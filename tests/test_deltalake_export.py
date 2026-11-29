@@ -524,6 +524,28 @@ class TestAssignBucket:
 
 
 # ---------------------------------------------------------------------------
+# partition column and strategy: both or neither
+# ---------------------------------------------------------------------------
+
+
+class TestColumnAndStrategy:
+    """A spec has a partition column and a strategy, or neither (flat)."""
+
+    @pytest.mark.parametrize(
+        "strategy", [None, "percentile_range", "uniform_range", "bucket"]
+    )
+    def test_a_flat_spec_has_no_strategy(self, strategy):
+        # The wizard can send a leftover strategy when a spec is set to flat.
+        spec = DeltaLakeOutputSpec(name="x", partition_strategy=strategy)
+        assert spec.partition_by is None
+        assert spec.partition_strategy is None
+
+    def test_a_column_needs_a_strategy(self):
+        with pytest.raises(ValueError, match="needs a partition_strategy"):
+            DeltaLakeOutputSpec(name="x", partition_by="id")
+
+
+# ---------------------------------------------------------------------------
 # bucket strategy (Iceberg bucket hash, through cavebear)
 # ---------------------------------------------------------------------------
 
@@ -548,9 +570,7 @@ class TestBucketSpec:
             name="x", partition_by="id", partition_strategy="bucket", n_partitions=n
         )
 
-    def test_needs_partition_by_and_no_morton(self):
-        with pytest.raises(ValueError, match="needs partition_by"):
-            DeltaLakeOutputSpec(name="x", partition_strategy="bucket")
+    def test_no_morton(self):
         with pytest.raises(ValueError, match="Morton"):
             DeltaLakeOutputSpec(
                 name="x",
@@ -1106,8 +1126,8 @@ class TestTableGeometryColumns:
         lookup.side_effect = lambda conn, name: {"a": ["pre_pt_position", "post_pt_position"], "b": []}[name]
         specs = [
             DeltaLakeOutputSpec(name="ctr_pt_position_morton", partition_by="ctr_pt_position_morton",
-                                source_geometry_column="ctr_pt_position"),
-            DeltaLakeOutputSpec(name="id", partition_by="id"),
+                                partition_strategy="uniform_range", source_geometry_column="ctr_pt_position"),
+            DeltaLakeOutputSpec(name="id", partition_by="id", partition_strategy="bucket"),
         ]
         assert _table_geometry_columns("conn", TableSource("a", "b"), specs) == [
             "ctr_pt_position", "post_pt_position", "pre_pt_position"]

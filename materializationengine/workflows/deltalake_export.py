@@ -105,11 +105,17 @@ class DeltaLakeOutputSpec:
                 'partition_strategy "hash" was removed: use "bucket" '
                 "(the Iceberg bucket hash, with a power-of-two n_partitions)"
             )
+        # A spec has a partition column and a strategy, or neither (flat). A flat
+        # spec ignores the strategy, so a leftover one (for example from the
+        # wizard) is cleared. A column without a strategy is an error.
+        if self.partition_by is None:
+            self.partition_strategy = None
+        elif self.partition_strategy is None:
+            raise ValueError(
+                f"output spec {self.name!r}: partition_by {self.partition_by!r} "
+                "needs a partition_strategy"
+            )
         if self.partition_strategy == "bucket":
-            if self.partition_by is None:
-                raise ValueError(
-                    f"output spec {self.name!r}: a bucket spec needs partition_by"
-                )
             if self.source_geometry_column is not None:
                 raise ValueError(
                     f"output spec {self.name!r}: a Morton column cannot use bucket; "

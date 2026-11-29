@@ -110,10 +110,16 @@ document.addEventListener("alpine:init", () => {
         spec.source_geometry_column = selectedCol;
         spec.partition_by = `${selectedCol}_morton`;
         spec.partition_strategy = "uniform_range";
-      } else {
-        // Non-spatial column (or flat)
+      } else if (selectedCol) {
+        // Non-spatial column. A flat spec has no strategy, so give it one.
         spec.source_geometry_column = null;
-        spec.partition_by = selectedCol || null;
+        spec.partition_by = selectedCol;
+        if (!spec.partition_strategy) spec.partition_strategy = "percentile_range";
+      } else {
+        // Flat: no column and no strategy. The server needs both or neither.
+        spec.source_geometry_column = null;
+        spec.partition_by = null;
+        spec.partition_strategy = null;
       }
       this.syncStore();
     },
@@ -208,7 +214,7 @@ document.addEventListener("alpine:init", () => {
         _editable: true,
         name: "",
         partition_by: null,
-        partition_strategy: "percentile_range",
+        partition_strategy: null,
         n_partitions: null,
         target_file_size_mb: null,
         max_row_group_size: null,
