@@ -92,6 +92,8 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 **Review focus:** the lineage and classification rules. Nothing touches the API.
 
 ### Phase 2: Live view endpoint, reroot-safe path
+**Why a separate reroot path (fcollman, decided):** recompute would be correct for every view, but passthrough views are useful enough to ship first, before the recompute engine exists. The reroot path is also expected to be faster: one indexed query against the frozen view, rerooting only the output rows. Once Phase 4 lands, benchmark both paths on minnie (`synapses_with_target_tags_v2` and `nucleus_detection_lookup_v1` filtered by root) and record the numbers here.
+
 **Deliverables**
 - New `LiveViewQuery` resource, `POST /datastack/<ds>/views/<view>/query`. Body: `timestamp`, `live_live`, filters keyed by view name, `select_columns`, `limit`, `desired_resolution`. Same decorators and response as `LiveTableQuery`.
 - New `blueprints/client/live_views.py:assemble_live_view_dataframe`:
