@@ -78,6 +78,13 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 - Push the branch and ask before opening a PR.
 
 ### Phase 1: Port lake_views and add a view live-analysis library (pure, no DB)
+**Status:** implemented on branch `live-views/1-analysis`. Deviations and findings:
+- `lake_views` gained `expand_view` (the expanded tree without engine rewrites) and `_fold_segmentation_joins`: any view joining `t` and `t__pcg` on id, in either order, now reads `t`'s lake. Before, `bdp_proofreading_status_and_strategy` (segmentation table first) was refused.
+- Fixed a latent `lake_views` bug: the shortcut that replaces a merge view with `SELECT *` from the lake applied to any `FROM t JOIN t__pcg` view, silently dropping a narrower select list. It now applies only to views named `<t>__<pcg>_merge` whose select list is plain columns.
+- `UNION ALL` views are reroot-safe when every branch pairs its root and supervoxel columns; `UNION` (deduplicating) over roots is root logic, like `DISTINCT`.
+- Minnie v1966 classification: reroot = `synapses_pni_2_v1_filtered_view`, `synapse_target_predictions_ssa_join`, `synapses_with_target_tags_v2`, `bdp_proofreading_status_and_strategy`, and the six cell-type views with no root columns. Recompute = the other 11. None unsupported.
+- `view_defs.py` also has `table_columns` / `lake_columns`, which read base-table columns from the database.
+
 **Deliverables**
 - Port `lake_views.py`, `tests/test_lake_views.py` and `tests/test_data/minnie65_views_v1966.json` from `view-pilot`. Add `duckdb>=1.1` and `sqlglot>=25` to `pyproject.toml`; master has neither, and Daft isn't needed. Port `view_definitions(engine)` (pg_get_viewdef plus columns; `view-pilot:workflows/lake_views_stage.py:140`) into a small `blueprints/client/view_defs.py`. Add `definitions_equivalent(prod_defs, frozen_defs, view)`, which compares normalized expanded sqlglot trees; the reroot path uses it. Add fixture tests where production has split tables and the frozen copy has `_merge` views. They are equivalent, and a definition that really changed is not.
 - New `blueprints/client/view_live_analysis.py`:
