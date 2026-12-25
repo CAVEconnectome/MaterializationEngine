@@ -58,6 +58,10 @@ dependencies = [
     # the RayCluster spec (values ray.rayVersion / terraform var ray_version).
     # These two must be bumped together.
     "ray[default]==2.57.0",
+    # Live view queries: view SQL (pg_get_viewdef) is parsed and analyzed with sqlglot and
+    # recomputed over base-table snapshots in an in-process DuckDB.
+    "duckdb>=1.1",
+    "sqlglot>=25",
 ]
 authors = [
     { name = "Forrest Collman", email = "forrestc@alleninstitute.org" },
