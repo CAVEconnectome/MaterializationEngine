@@ -259,6 +259,8 @@ def pytest_collection_modifyitems(session, config, items):
         "TestUpdateRootIds",
         "TestCreateFrozenVersion",
         "TestQueryEndpointParity",
+        "TestLiveTableQuery",
+        "TestSnapshot",
     ]
 
     # filter items and remove non-class based tests

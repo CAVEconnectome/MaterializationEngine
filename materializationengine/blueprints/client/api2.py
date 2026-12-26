@@ -41,17 +41,9 @@ from materializationengine.blueprints.client.common import (
     unhandled_exception as common_unhandled_exception,
 )
 from materializationengine.blueprints.client.datastack import validate_datastack
+from materializationengine.blueprints.client.live_snapshot import snapshot_table_at
 from materializationengine.blueprints.client.live_views import assemble_live_view_dataframe
-from materializationengine.blueprints.client.live_common import (
-    apply_filters,
-    get_closest_versions,
-    resolve_live_version,
-)
-from materializationengine.blueprints.client.new_query import (
-    remap_query,
-    strip_root_id_filters,
-    update_rootids,
-)
+from materializationengine.blueprints.client.live_common import get_closest_versions
 from materializationengine.blueprints.client.precomputed import AnnotationWriter
 from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.schemas import (
@@ -63,7 +55,6 @@ from materializationengine.blueprints.client.schemas import (
 )
 from materializationengine.blueprints.client.utils import (
     after_request,
-    collect_crud_columns,
     create_query_response,
     get_latest_version,
     update_notice_text_warnings,
@@ -314,321 +305,6 @@ def check_joins(joins):
         check_column_for_root_id(join[3])
         
         
-def execute_materialized_query(
-    datastack: str,
-    aligned_volume: str,
-    mat_version: int,
-    pcg_table_name: str,
-    user_data: dict,
-    query_map: dict,
-    cg_client,
-    random_sample: int = None,
-    split_mode: bool = False,
-    direct_sql_pandas: bool = False,
-) -> pd.DataFrame:
-    """_summary_
-
-    Args:
-        datastack (str): datastack to query on
-        mat_version (int): verison to query on
-        user_data (dict): dictionary of query payload including filters
-        query_map (dict): mapping of model column names to dataframe column names
-        cg_client: chunkedgraph client to use for root id lookups
-        random_sample (int, optional): number of random samples to get using TABLESAMPLE. Defaults to None.
-        split_mode (bool, optional): whether to use split mode for the query. Defaults to False.
-        direct_sql_pandas (bool, optional): whether to use pandas for the query. Defaults to False.
-
-    Returns:
-        pd.DataFrame: a dataframe with the results of the query in the materialized version
-        dict[dict]: a dictionary of table names, with values that are a dictionary
-        that has keys of model column names, and values of their name in the dataframe with suffixes added
-        if necessary to disambiguate.
-    """
-    mat_db_name = f"{datastack}__mat{mat_version}"
-    with db_manager.session_scope(mat_db_name) as session:    
-        mat_row_count = (
-            session.query(MaterializedMetadata.row_count)
-            .filter(MaterializedMetadata.table_name == user_data["table"])
-            .scalar()
-        )
-        # Validate random_sample to prevent TABLESAMPLE errors
-        if random_sample is not None:
-            if not np.isfinite(random_sample) or random_sample <= 0:
-                print(f"WARNING: Invalid random_sample: {random_sample}, setting to None")
-                random_sample = None
-            elif mat_row_count <= 0:
-                print(f"WARNING: Invalid mat_row_count: {mat_row_count}, setting random_sample to None")
-                random_sample = None
-            elif random_sample >= mat_row_count:
-                random_sample = None
-            else:
-                percentage = (100.0 * random_sample) / mat_row_count
-                if not np.isfinite(percentage) or percentage <= 0:
-                    print(f"WARNING: Invalid percentage calculation: {percentage}, setting random_sample to None")
-                    random_sample = None
-                elif percentage > 100.0:
-                    print(f"WARNING: Percentage > 100%: {percentage}, setting random_sample to None")
-                    random_sample = None
-                else:
-                    random_sample = percentage
-
-        if mat_row_count:
-            # Decide between TABLESAMPLE and hash-based sampling based on sample size
-            hash_config = user_data.get("hash_sampling_config")
-            use_hash_sampling = False
-            use_random_sample = random_sample
-            
-            if hash_config and hash_config.get("enabled"):
-                # Use QUERY_LIMIT_SIZE from Flask config instead of parameter
-                max_points = current_app.config.get("PRECOMPUTED_OVERVIEW_MAX_SIZE", 50000)
-                
-                # Get configurable threshold for switching from TABLESAMPLE to hash sampling
-                hash_sampling_threshold = current_app.config.get("HASH_SAMPLING_THRESHOLD_PERCENT", 5.0)
-                volume_fraction = hash_config.get("volume_fraction", 1.0)
-                
-                # Validate volume_fraction to prevent invalid calculations
-                if not np.isfinite(volume_fraction) or volume_fraction <= 0:
-                    print(f"WARNING: Invalid volume_fraction in hash_config: {volume_fraction}, using 1.0")
-                    volume_fraction = 1.0
-                elif volume_fraction > 1.0:
-                    print(f"WARNING: volume_fraction > 1.0 in hash_config: {volume_fraction}, capping at 1.0")
-                    volume_fraction = 1.0
-                    
-                # Calculate what percentage of the table we need to sample
-                if mat_row_count > 0 and volume_fraction > 0:
-                    sample_percentage = (max_points * 100.0) / (mat_row_count * volume_fraction)
-                else:
-                    print(f"WARNING: Invalid values for percentage calculation: mat_row_count={mat_row_count}, volume_fraction={volume_fraction}")
-                    sample_percentage = 100.0  # Fallback to no sampling
-                
-                if sample_percentage >= 100.0:  # Table is small enough - show all points
-                    # No sampling needed, table has fewer rows than QUERY_LIMIT_SIZE
-                    use_hash_sampling = False
-                    use_random_sample = None
-                elif sample_percentage < hash_sampling_threshold:  # Less than threshold - use TABLESAMPLE
-                    # Calculate percentage needed (with some buffer to account for randomness)
-                    use_random_sample = sample_percentage
-                    # Validate that use_random_sample is valid for TABLESAMPLE
-                    if not np.isfinite(use_random_sample) or use_random_sample <= 0:
-                        print(f"WARNING: Invalid use_random_sample: {use_random_sample}, switching to hash sampling")
-                        use_hash_sampling = True
-                        use_random_sample = None
-                    elif use_random_sample > 100.0:
-                        print(f"WARNING: use_random_sample > 100%: {use_random_sample}, capping at 100%")
-                        use_random_sample = 100.0
-                        use_hash_sampling = False
-                    else:
-                        use_hash_sampling = False
-                else:  # Threshold to 100% of table - use hash-based sampling
-                    use_hash_sampling = True
-                    use_random_sample = None  # Don't use TABLESAMPLE when using hash sampling
-            
-            # setup a query manager
-            qm = QueryManager(
-                mat_db_name,
-                segmentation_source=pcg_table_name,
-                meta_db_name=aligned_volume,
-                split_mode=split_mode,
-                random_sample=use_random_sample,
-                direct_sql_pandas=direct_sql_pandas
-            )
-            qm.configure_query(user_data)
-            qm.apply_filter({user_data["table"]: {"valid": True}}, qm.apply_equal_filter)
-            
-            # Apply hash-based sampling if determined above
-            if use_hash_sampling:
-                qm.add_hash_spatial_sampling(
-                    table_name=hash_config["table_name"],
-                    spatial_column=hash_config["spatial_column"], 
-                    max_points=max_points,  # Use the max_points from QUERY_LIMIT_SIZE
-                    total_row_count=mat_row_count
-                )
-            
-            # return the result
-            df, column_names = qm.execute_query(
-                desired_resolution=user_data["desired_resolution"]
-            )
-            df, warnings = update_rootids(df, user_data["timestamp"], query_map, cg_client)
-            if "limit" in user_data:
-                if len(df) >= user_data["limit"]:
-                    warnings.append(
-                        f"result has {len(df)} entries, which is equal or more \
-        than limit of {user_data['limit']} there may be more results which are not shown"
-                    )
-            if not direct_sql_pandas:
-                warnings.append(sql_query_warning)
-            return df, column_names, warnings
-        else:
-            return None, {}, []
-
-
-
-def execute_production_query(
-    aligned_volume_name: str,
-    segmentation_source: str,
-    user_data: dict,
-    chosen_timestamp: datetime.datetime,
-    cg_client,
-    allow_missing_lookups: bool = False,
-    direct_sql_pandas: bool = False,
-) -> pd.DataFrame:
-    """_summary_
-
-    Args:
-        datastack (str): _description_
-        user_data (dict): _description_
-        timestamp_start (datetime.datetime): _description_
-        timestamp_end (datetime.datetime): _description_
-
-    Returns:
-        pd.DataFrame: dataframe of query
-        dict: _map of table name to column name mappings
-        dict: list of warnings
-    """
-    user_timestamp = user_data["timestamp"]
-    if chosen_timestamp < user_timestamp:
-        query_forward = True
-        start_time = chosen_timestamp
-        end_time = user_timestamp
-    elif chosen_timestamp > user_timestamp:
-        query_forward = False
-        start_time = user_timestamp
-        end_time = chosen_timestamp
-    else:
-        abort(400, "do not use live live query to query a materialized timestamp")
-
-    # setup a query manager on production database with split tables
-    qm = QueryManager(
-        aligned_volume_name,
-        segmentation_source,
-        split_mode=True,
-        split_mode_outer=True,
-        direct_sql_pandas=direct_sql_pandas
-    )
-    user_data_modified = strip_root_id_filters(user_data)
-
-    qm.configure_query(user_data_modified)
-    qm.select_column(user_data["table"], "created")
-    qm.select_column(user_data["table"], "deleted")
-    qm.select_column(user_data["table"], "superceded_id")
-    qm.apply_table_crud_filter(user_data["table"], start_time, end_time)
-    df, column_names = qm.execute_query(
-        desired_resolution=user_data["desired_resolution"]
-    )
-
-    df, warnings = update_rootids(
-        df, user_timestamp, {}, cg_client, allow_missing_lookups
-    )
-    if "limit" in user_data:
-        if len(df) >= user_data["limit"]:
-            warnings.append(
-                f"result has {len(df)} entries, which is equal or more \
-    than limit of {user_data['limit']} there may be more results which are not shown"
-            )
-    return df, column_names, warnings
-
-
-def combine_queries(
-    mat_df: pd.DataFrame,
-    prod_df: pd.DataFrame,
-    chosen_version: AnalysisVersion,
-    user_data: dict,
-    column_names: dict,
-    column_names_prod: dict,
-) -> pd.DataFrame:
-    """combine a materialized query with an production query
-       will remove deleted rows from materialized query,
-       strip deleted entries from prod_df remove any CRUD columns
-       and then append the two dataframes together to be a coherent
-       result.
-
-    Args:
-        mat_df (pd.DataFrame): _description_
-        prod_df (pd.DataFrame): _description_
-        user_data (dict): _description_
-        
-
-    Returns:
-        pd.DataFrame: _description_
-    """
-    crud_columns, created_columns = collect_crud_columns(column_names=column_names_prod)
-    if mat_df is not None:
-        if len(mat_df) == 0:
-            if prod_df is None:
-                return mat_df.drop(columns=crud_columns, axis=1, errors="ignore")
-            else:
-                mat_df = None
-    user_timestamp = user_data["timestamp"]
-    chosen_timestamp = pytz.utc.localize(chosen_version.time_stamp)
-    table = user_data["table"]
-    if mat_df is not None:
-        mat_df = mat_df.set_index(column_names[table]["id"])
-    if prod_df is not None:
-        prod_df = prod_df.set_index(column_names[table]["id"])
-    if (prod_df is None) and (mat_df is None):
-        abort(400, f"This query on table {user_data['table']} returned no results")
-
-    # if there is nothing to combine, just return the prod table to reflect 
-    # schema with no rows
-    if (mat_df is None) and len(prod_df)==0:
-        cut_prod_df = prod_df.drop(crud_columns, axis=1,errors="ignore")
-        if len(created_columns) > 0:
-            cut_prod_df = cut_prod_df.drop(created_columns, axis=1,errors="ignore")
-        return cut_prod_df.reset_index()
-
-    if prod_df is not None:
-        # if we are moving forward in time
-        if chosen_timestamp < user_timestamp:
-            deleted_between = (
-                prod_df[column_names_prod[table]["deleted"]] > chosen_timestamp
-            ) & (prod_df[column_names_prod[table]["deleted"]] < user_timestamp)
-            created_between = (
-                prod_df[column_names_prod[table]["created"]] > chosen_timestamp
-            ) & (prod_df[column_names_prod[table]["created"]] < user_timestamp)
-
-            to_delete_in_mat = deleted_between & ~created_between
-            to_add_in_mat = created_between & ~deleted_between
-            if len(prod_df[deleted_between].index) > 0:
-                cut_prod_df = prod_df.drop(prod_df[deleted_between].index, axis=0)
-            else:
-                cut_prod_df = prod_df
-        else:
-            deleted_between = (
-                prod_df[column_names_prod[table]["deleted"]] > user_timestamp
-            ) & (prod_df[column_names_prod[table]["deleted"]] < chosen_timestamp)
-            created_between = (
-                prod_df[column_names_prod[table]["created"]] > user_timestamp
-            ) & (prod_df[column_names_prod[table]["created"]] < chosen_timestamp)
-            to_delete_in_mat = created_between & ~deleted_between
-            to_add_in_mat = deleted_between & ~created_between
-            if len(prod_df[created_between].index) > 0:
-                cut_prod_df = prod_df.drop(prod_df[created_between].index, axis=0)
-            else:
-                cut_prod_df = prod_df
-        # # delete those rows from materialized dataframe
-
-        cut_prod_df = cut_prod_df.drop(crud_columns, axis=1)
-
-        if mat_df is not None:
-            created_columns = [c for c in created_columns if c not in mat_df]
-            if len(created_columns) > 0:
-                cut_prod_df = cut_prod_df.drop(created_columns, axis=1)
-
-            if len(prod_df[to_delete_in_mat].index) > 0:
-                mat_df = mat_df.drop(
-                    prod_df[to_delete_in_mat].index, axis=0, errors="ignore"
-                )
-            comb_df = pd.concat([cut_prod_df, mat_df])
-        else:
-            comb_df = prod_df[to_add_in_mat].drop(
-                columns=crud_columns, axis=1, errors="ignore"
-            )
-    else:
-        comb_df = mat_df.drop(columns=crud_columns, axis=1, errors="ignore")
-
-    return comb_df.reset_index()
-
-
 @client_bp.expect(metadata_parser)
 @client_bp.route("/datastack/<string:datastack_name>/versions")
 class DatastackVersions(Resource):
@@ -1567,87 +1243,19 @@ def assemble_live_query_dataframe(user_data, datastack_name, args):
     aligned_vol, _ = get_relevant_datastack_info(datastack_name)
     with request_db_session(aligned_vol) as db:
         check_read_permission(db, user_data["table"])
-    allow_invalid_root_ids = args.get("allow_invalid_root_ids", False)
-    live_version = resolve_live_version(datastack_name, user_data)
-    loc_cv_time_stamp = live_version.time_stamp
-    loc_cv_version_number = live_version.version
-    loc_cv_is_merged = live_version.is_merged
-    chosen_timestamp_utc = live_version.timestamp_utc
-    effective_datastack_name_for_mat_query = live_version.datastack
-    aligned_volume_for_mat_query = live_version.aligned_volume
-    pcg_table_name_for_mat_query = live_version.pcg_table_name
-    cg_client = chunkedgraph_cache.get_client(pcg_table_name_for_mat_query)
-
-    meta_db_aligned_volume, _ = get_relevant_datastack_info(datastack_name) 
-    with request_db_session(meta_db_aligned_volume) as meta_db:
-        md = meta_db.database.get_table_metadata(user_data["table"])
-        if not user_data.get("desired_resolution", None):
-            des_res = [
-                md["voxel_resolution_x"],
-                md["voxel_resolution_y"],
-                md["voxel_resolution_z"],
-            ]
-            user_data["desired_resolution"] = des_res
-
-    modified_user_data, query_map, remap_warnings = remap_query(
-        user_data,
-        chosen_timestamp_utc, 
-        cg_client,
-        allow_invalid_root_ids,
-    )
     direct_sql_pandas = args.get("direct_sql_pandas", False)
-    mat_df, column_names, mat_warnings = execute_materialized_query(
-        effective_datastack_name_for_mat_query, 
-        aligned_volume_for_mat_query,           
-        loc_cv_version_number,                  
-        pcg_table_name_for_mat_query,           
-        modified_user_data,
-        query_map,
-        cg_client,                              
+    snapshot = snapshot_table_at(
+        datastack_name,
+        user_data,
+        allow_invalid_root_ids=args.get("allow_invalid_root_ids", False),
+        allow_missing_lookups=args.get("allow_missing_lookups", True),
         random_sample=args.get("random_sample", None),
-        split_mode=not loc_cv_is_merged,
         direct_sql_pandas=direct_sql_pandas,
     )
-    
-    prod_df = None
-    prod_warnings = []
-    column_names_prod = {} 
-
-    last_modified_in_md_utc = pytz.utc.localize(md["last_modified"])
-    if (last_modified_in_md_utc > chosen_timestamp_utc) or (last_modified_in_md_utc > user_data["timestamp"]):
-        prod_aligned_volume, prod_pcg_table_name = get_relevant_datastack_info(datastack_name) 
-        
-        cg_client_for_prod = cg_client
-        if pcg_table_name_for_mat_query != prod_pcg_table_name:
-            cg_client_for_prod = chunkedgraph_cache.get_client(prod_pcg_table_name)
-
-        prod_df, column_names_prod, prod_warnings = execute_production_query(
-            prod_aligned_volume,
-            prod_pcg_table_name,
-            user_data,
-            chosen_timestamp_utc,
-            cg_client_for_prod,
-            args.get("allow_missing_lookups", True),
-            direct_sql_pandas=direct_sql_pandas,
-        )
-        if mat_df is None and prod_df is not None:
-            column_names = column_names_prod
-    
-    class MinimalChosenVersion:
-        def __init__(self, naive_timestamp):
-            self.time_stamp = naive_timestamp
-
-    naive_ts_for_combine = loc_cv_time_stamp 
-    minimal_chosen_version_for_combine = MinimalChosenVersion(naive_ts_for_combine)
-
-    df = combine_queries(mat_df, prod_df, minimal_chosen_version_for_combine, user_data, column_names, column_names_prod)
-    df = apply_filters(df, user_data, column_names)
-    
-    final_remap_warnings = remap_warnings if isinstance(remap_warnings, list) else ([remap_warnings] if remap_warnings else [])
-    final_mat_warnings = mat_warnings if isinstance(mat_warnings, list) else ([mat_warnings] if mat_warnings else [])
-    final_prod_warnings = prod_warnings if isinstance(prod_warnings, list) else ([prod_warnings] if prod_warnings else [])
+    df, column_names = snapshot.df, snapshot.column_names
+    mat_warnings = snapshot.mat_warnings
     if not direct_sql_pandas:
-        final_mat_warnings.append(sql_query_warning)
+        mat_warnings.append(sql_query_warning)
     # we want to drop columns that the user didn't ask for (mostly supervoxel columns)
     filter_column_names = copy.deepcopy(column_names)
     if user_data.get('select_columns', None) is not None:
@@ -1657,7 +1265,7 @@ def assemble_live_query_dataframe(user_data, datastack_name, args):
                     # then we want to drop this column
                     df.drop(df_col_name, axis=1, inplace=True)
                     filter_column_names[table].pop(col)
-    return df, filter_column_names, final_mat_warnings, final_prod_warnings, final_remap_warnings
+    return df, filter_column_names, mat_warnings, snapshot.prod_warnings, snapshot.remap_warnings
 
 
 @client_bp.expect(query_parser)

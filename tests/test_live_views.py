@@ -123,11 +123,11 @@ class FakeCG:
 def api(test_app, monkeypatch, datastack):
     import middle_auth_client.decorators as auth
     from materializationengine.blueprints.client import datastack as ds_module
-    from materializationengine.blueprints.client import live_common, live_views
+    from materializationengine.blueprints.client import live_common, live_snapshot, live_views
 
     monkeypatch.setattr(auth, "AUTH_DISABLED", True)
     info = lambda name: (datastack, PCG)  # noqa: E731
-    for module in (ds_module, live_common, live_views):
+    for module in (ds_module, live_common, live_snapshot, live_views):
         monkeypatch.setattr(module, "get_relevant_datastack_info", info)
     monkeypatch.setattr(live_views.chunkedgraph_cache, "get_client", lambda pcg: FakeCG())
     # nothing changed after the version unless a test says so

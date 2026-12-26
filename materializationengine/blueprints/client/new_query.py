@@ -16,86 +16,93 @@ def update_rootids(
     allow_missing_lookups: bool = False,
     sv_columns=None,
 ):
-    # post process the dataframe to update all the root_ids columns
-    # with the most up to date get roots.
-    # sv_columns: the supervoxel columns to follow (each beside its <prefix>root_id); by
-    # default every column ending in supervoxel_id
-    if len(future_map) == 0:
-        future_map = None
+    """Every `<prefix>root_id` of df looked up again at timestamp from its
+    `<prefix>supervoxel_id`. future_map: root ids replaced outright first. sv_columns: the
+    supervoxel columns to follow; by default every column ending in supervoxel_id."""
+    (df, warnings), = update_rootids_many(
+        [RerootFrame(df, future_map, allow_missing_lookups, sv_columns)], timestamp, cg_client)
+    return df, warnings
 
-    if sv_columns is None:
-        sv_columns = [c for c in df.columns if c.endswith("supervoxel_id")]
 
-    all_root_ids = np.empty(0, dtype=np.int64)
-    warnings = []
-    # go through the columns and collect all the root_ids to check
-    # to see if they need updating
-    for sv_col in sv_columns:
-        num_ones = np.sum(df[sv_col] == 1)
-        if num_ones > 0:
-            msg = f"There are {num_ones} annotations that need supervoxel lookups, wait till new annotation ingest is done or pick an less recent timestamp"
-            if allow_missing_lookups:
-                warnings.append(msg)
-                not_ones = df[sv_col] != 1
-                df = df[not_ones]
-            else:
-                abort(406, msg)
+class RerootFrame:
+    """One DataFrame to reroot, with how (see update_rootids)."""
 
-        root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
-        # use the future map to update rootIDs
-        if future_map is not None:
-            df[root_id_col].replace(future_map, inplace=True)
-        all_root_ids = np.append(all_root_ids, df[root_id_col].values.copy())
+    def __init__(self, df, future_map=None, allow_missing_lookups=False, sv_columns=None):
+        self.df = df
+        self.future_map = future_map
+        self.allow_missing_lookups = allow_missing_lookups
+        self.sv_columns = sv_columns
 
-    uniq_root_ids = np.unique(all_root_ids)
 
-    del all_root_ids
+def update_rootids_many(frames, timestamp: datetime.datetime, cg_client):
+    """update_rootids for several DataFrames at once: one is_latest_roots call and one
+    get_roots call for all of them, instead of a pair per frame. Returns [(df, warnings)]."""
+    if all(frame.df is None for frame in frames):
+        return [(None, []) for _ in frames]
+    prepared = []
+    all_root_ids = [np.empty(0, dtype=np.int64)]
+    for frame in frames:
+        df, warnings = frame.df, []
+        if df is None:
+            prepared.append((None, [], [], warnings))
+            continue
+        future_map = frame.future_map if frame.future_map else None
+        sv_columns = frame.sv_columns
+        if sv_columns is None:
+            sv_columns = [c for c in df.columns if c.endswith("supervoxel_id")]
+        for sv_col in sv_columns:
+            num_ones = np.sum(df[sv_col] == 1)
+            if num_ones > 0:
+                msg = f"There are {num_ones} annotations that need supervoxel lookups, wait till new annotation ingest is done or pick an less recent timestamp"
+                if frame.allow_missing_lookups:
+                    warnings.append(msg)
+                    df = df[df[sv_col] != 1]
+                else:
+                    abort(406, msg)
+            root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
+            # use the future map to update rootIDs
+            if future_map is not None:
+                df[root_id_col].replace(future_map, inplace=True)
+            all_root_ids.append(df[root_id_col].values.copy())
+        prepared.append((df, sv_columns, [], warnings))
+
+    uniq_root_ids = np.unique(np.concatenate(all_root_ids).astype(np.int64))
     uniq_root_ids = uniq_root_ids[uniq_root_ids != 0]
-    # logging.info(f"uniq_root_ids {uniq_root_ids}")
-
     is_latest_root = cg_client.is_latest_roots(uniq_root_ids, timestamp=timestamp)
-    latest_root_ids = uniq_root_ids[is_latest_root]
-    latest_root_ids = np.concatenate([[0], latest_root_ids])
+    latest_root_ids = np.concatenate([[0], uniq_root_ids[is_latest_root]])
 
-    # go through the columns and collect all the supervoxel ids to update
-    all_svids = np.empty(0, dtype=np.int64)
-    all_is_latest = []
-    all_svid_lengths = []
-    for sv_col in sv_columns:
-        root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
-        svids = df[sv_col].values
-        root_ids = df[root_id_col]
-        is_latest_root = np.isin(root_ids, latest_root_ids)
-        all_is_latest.append(is_latest_root)
-        n_svids = len(svids[~is_latest_root])
-        all_svid_lengths.append(n_svids)
-        logging.info(f"{sv_col} has {n_svids} to update")
-        all_svids = np.append(all_svids, svids[~is_latest_root])
-    logging.info(f"num zero svids: {np.sum(all_svids==0)}")
-    logging.info(f"all_svids dtype {all_svids.dtype}")
-    logging.info(f"all_svid_lengths {all_svid_lengths}")
-
-    # find the up to date root_ids for those supervoxels
+    # collect the supervoxels whose root is out of date, frame by frame and column by column
+    all_svids = [np.empty(0, dtype=np.int64)]
+    for df, sv_columns, stale, _ in prepared:
+        if df is None:
+            continue
+        for sv_col in sv_columns:
+            root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
+            is_latest = np.isin(df[root_id_col], latest_root_ids)
+            stale.append(is_latest)
+            svids = df[sv_col].values[~is_latest]
+            logging.info(f"{sv_col} has {len(svids)} to update")
+            all_svids.append(svids)
+    all_svids = np.concatenate(all_svids)
     updated_root_ids = cg_client.get_roots(all_svids, timestamp=timestamp)
     del all_svids
 
-    # loop through the columns again replacing the root ids with their updated
-    # supervoxelids
-    k = 0
-    for is_latest_root, n_svids, sv_col in zip(
-        all_is_latest, all_svid_lengths, sv_columns
-    ):
-        root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
-        root_ids = df[root_id_col].values.copy()
-
-        uroot_id = updated_root_ids[k : k + n_svids]
-        k += n_svids
-        root_ids[~is_latest_root] = uroot_id
-        # ran into an isssue with pyarrow producing read only columns
-        df[root_id_col] = None
-        df[root_id_col] = root_ids
-
-    return df, warnings
+    results, k = [], 0
+    for df, sv_columns, stale, warnings in prepared:
+        if df is None:
+            results.append((None, warnings))
+            continue
+        for is_latest, sv_col in zip(stale, sv_columns):
+            root_id_col = sv_col[: -len("supervoxel_id")] + "root_id"
+            n_svids = int(np.sum(~is_latest))
+            root_ids = df[root_id_col].values.copy()
+            root_ids[~is_latest] = updated_root_ids[k: k + n_svids]
+            k += n_svids
+            # ran into an isssue with pyarrow producing read only columns
+            df[root_id_col] = None
+            df[root_id_col] = root_ids
+        results.append((df, warnings))
+    return results
 
 
 def strip_root_id_filters(user_data):
