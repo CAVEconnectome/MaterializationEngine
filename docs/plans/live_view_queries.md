@@ -100,6 +100,13 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 **Review focus:** the lineage and classification rules. Nothing touches the API.
 
 ### Phase 2: Live view endpoint, reroot-safe path
+**Status:** implemented on branch `live-views/2-reroot`. Deviations and findings:
+- Shared pieces moved to `blueprints/client/live_common.py`: `get_closest_versions`, `apply_filters` (with the `filter_out_dict` fix), and a new `resolve_live_version`, which `assemble_live_query_dataframe` now uses for its version and parent-version block.
+- Root out-filters (`filter_out_dict` on a `*_root_id`) are applied only after the reroot: excluding a root at T has no equivalent in the version's ids. Other out-filters use a new `QueryManager.apply_notin_filter`. The existing table and view paths still send `col != [list]` for out-filters with lists, which Postgres rejects; that pre-existing bug is left for a separate fix.
+- The client namespace's error handlers turn every HTTP error into a 500 (a re-raised 400 included). `LiveViewQuery` returns its own 400/404/501 responses so callers can tell "needs recompute" (501) apart from failures.
+- `update_rootids` takes an optional `sv_columns`, so only the analyzer's root/supervoxel pairs are rerooted.
+- Base-table read permissions are not checked, matching the existing versioned view endpoint.
+
 **Why a separate reroot path (fcollman, decided):** recompute would be correct for every view, but passthrough views are useful enough to ship first, before the recompute engine exists. The reroot path is also expected to be faster: one indexed query against the frozen view, rerooting only the output rows. Once Phase 4 lands, benchmark both paths on minnie (`synapses_with_target_tags_v2` and `nucleus_detection_lookup_v1` filtered by root) and record the numbers here.
 
 **Deliverables**

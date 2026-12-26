@@ -41,6 +41,12 @@ from materializationengine.blueprints.client.common import (
     unhandled_exception as common_unhandled_exception,
 )
 from materializationengine.blueprints.client.datastack import validate_datastack
+from materializationengine.blueprints.client.live_views import assemble_live_view_dataframe
+from materializationengine.blueprints.client.live_common import (
+    apply_filters,
+    get_closest_versions,
+    resolve_live_version,
+)
 from materializationengine.blueprints.client.new_query import (
     remap_query,
     strip_root_id_filters,
@@ -51,6 +57,7 @@ from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.schemas import (
     AnalysisViewSchema,
     ComplexQuerySchema,
+    LiveViewQuerySchema,
     SimpleQuerySchema,
     V2QuerySchema,
 )
@@ -291,48 +298,6 @@ def check_aligned_volume(aligned_volume):
         abort(400, f"aligned volume: {aligned_volume} not valid")
 
 
-def get_closest_versions(datastack_name: str, timestamp: datetime.datetime):
-    avn, _ = get_relevant_datastack_info(datastack_name)
-    analysis_version_schema = AnalysisVersionSchema() # Instantiate the schema
-
-
-    with db_manager.session_scope(avn) as session:
-        # query analysis versions to get a valid version which is
-        # the closest to the timestamp while still being older
-        # than the timestamp
-        past_version = (
-            session.query(AnalysisVersion)
-            .filter(AnalysisVersion.datastack == datastack_name)
-            .filter(AnalysisVersion.valid == True)
-            .filter(AnalysisVersion.time_stamp <= timestamp)
-            .order_by(AnalysisVersion.time_stamp.desc())
-            .first()
-        )
-
-        if past_version:
-            past_v_data = analysis_version_schema.dump(past_version)
-        else:
-            past_v_data = None
-
-        # query analysis versions to get a valid version which is
-        # the closest to the timestamp while still being newer
-        # than the timestamp
-        future_version = (
-            session.query(AnalysisVersion)
-            .filter(AnalysisVersion.datastack == datastack_name)
-            .filter(AnalysisVersion.valid == True)
-            .filter(AnalysisVersion.time_stamp >= timestamp)
-            .order_by(AnalysisVersion.time_stamp.asc())
-            .first()
-        )
-
-        if future_version:
-            future_v_data = analysis_version_schema.dump(future_version)
-        else:
-            future_v_data = None
-    return past_v_data, future_v_data, avn
-
-
 def check_column_for_root_id(col):
     if isinstance(col, str):
         if col.endswith("root_id"):
@@ -561,53 +526,6 @@ def execute_production_query(
     than limit of {user_data['limit']} there may be more results which are not shown"
             )
     return df, column_names, warnings
-
-
-def apply_filters(df, user_data, column_names):
-    filter_in_dict = user_data.get("filter_in_dict", None)
-    filter_out_dict = user_data.get("filter_out_dict", None)
-    filter_equal_dict = user_data.get("filter_equal_dict", None)
-    filter_greater_dict = user_data.get("filter_greater_dict", None)
-    filter_less_dict = user_data.get("filter_less_dict", None)
-    filter_greater_equal_dict = user_data.get("filter_greater_equal_dict", None)
-    filter_less_equal_dict = user_data.get("filter_less_equal_dict", None)
-
-    if filter_in_dict:
-        for table, filter in filter_in_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname].isin(val)]
-    if filter_out_dict:
-        for table, filter in filter_in_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[~df[colname].isin(val)]
-    if filter_equal_dict:
-        for table, filter in filter_equal_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname] == val]
-    if filter_greater_dict:
-        for table, filter in filter_greater_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname] > val]
-    if filter_less_dict:
-        for table, filter in filter_less_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname] < val]
-    if filter_greater_equal_dict:
-        for table, filter in filter_greater_equal_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname] >= val]
-    if filter_less_equal_dict:
-        for table, filter in filter_less_equal_dict.items():
-            for col, val in filter.items():
-                colname = column_names[table][col]
-                df = df[df[colname] <= val]
-    return df
 
 
 def combine_queries(
@@ -1646,68 +1564,18 @@ def assemble_live_query_dataframe(user_data, datastack_name, args):
         current_app.config["QUERY_LIMIT_SIZE"],
         user_data.get("limit", current_app.config["QUERY_LIMIT_SIZE"]),
     )
-    past_ver, future_ver, aligned_vol = get_closest_versions(
-        datastack_name, user_data["timestamp"]
-    )
+    aligned_vol, _ = get_relevant_datastack_info(datastack_name)
     with request_db_session(aligned_vol) as db:
         check_read_permission(db, user_data["table"])
     allow_invalid_root_ids = args.get("allow_invalid_root_ids", False)
-    # TODO add table owner warnings
-    # if has_joins:
-    #    abort(400, "we are not supporting joins yet")
-    # if future_ver is None and has_joins:
-    #    abort(400, 'we do not support joins when there is no future version')
-    # elif has_joins:
-    #     # run a future to past map version of the query
-    #     check_joins(joins)
-    #     chosen_version = future_ver
-    if (past_ver is None) and (future_ver is None):
-        abort(
-            400,
-            "there is no future or past version for this timestamp, is materialization broken?",
-        )
-    elif past_ver is not None:
-        chosen_version = past_ver
-    else:
-        chosen_version = future_ver
-
-    loc_cv_time_stamp = chosen_version["time_stamp"]
-    loc_cv_parent_version_id = chosen_version.get("parent_version")
-    loc_cv_datastack_name = chosen_version["datastack"]
-    loc_cv_version_number = chosen_version["version"]
-    loc_cv_is_merged = chosen_version["is_merged"]
-    if isinstance(loc_cv_time_stamp, str):
-        loc_cv_time_stamp = datetime.datetime.fromisoformat(loc_cv_time_stamp)
-
-    chosen_timestamp_utc = pytz.utc.localize(loc_cv_time_stamp)
-    
-    effective_datastack_name_for_mat_query = datastack_name
-
-    # map public version datastacks to their private versions
-    if loc_cv_parent_version_id is not None:
-        target_datastack_for_parent_lookup = loc_cv_datastack_name 
-        with db_manager.session_scope(aligned_vol) as session:
-            target_parent_version_obj = (
-                session.query(AnalysisVersion)
-                .filter(AnalysisVersion.id == loc_cv_parent_version_id)
-                .one_or_none()
-            )
-            if target_parent_version_obj:
-                effective_datastack_name_for_mat_query = target_parent_version_obj.datastack
-                
-                newest_version_in_parent_datastack = (
-                    session.query(AnalysisVersion)
-                    .filter(AnalysisVersion.datastack == effective_datastack_name_for_mat_query)
-                    .order_by(AnalysisVersion.time_stamp.desc())
-                    .first()
-                )
-                if newest_version_in_parent_datastack and user_data["timestamp"] > pytz.utc.localize(newest_version_in_parent_datastack.time_stamp):
-                    user_data["timestamp"] = pytz.utc.localize(newest_version_in_parent_datastack.time_stamp)
-            else:
-                current_app.logger.warning(f"Parent version ID {loc_cv_parent_version_id} not found in DB {aligned_vol} for datastack {target_datastack_for_parent_lookup}")
-
-
-    aligned_volume_for_mat_query, pcg_table_name_for_mat_query = get_relevant_datastack_info(effective_datastack_name_for_mat_query)
+    live_version = resolve_live_version(datastack_name, user_data)
+    loc_cv_time_stamp = live_version.time_stamp
+    loc_cv_version_number = live_version.version
+    loc_cv_is_merged = live_version.is_merged
+    chosen_timestamp_utc = live_version.timestamp_utc
+    effective_datastack_name_for_mat_query = live_version.datastack
+    aligned_volume_for_mat_query = live_version.aligned_volume
+    pcg_table_name_for_mat_query = live_version.pcg_table_name
     cg_client = chunkedgraph_cache.get_client(pcg_table_name_for_mat_query)
 
     meta_db_aligned_volume, _ = get_relevant_datastack_info(datastack_name) 
@@ -3455,6 +3323,65 @@ class ViewQuery(Resource):
         df, column_names, warnings = assemble_view_dataframe(
             datastack_name, version, view_name, data, args
         )
+        return create_query_response(
+            df,
+            warnings=warnings,
+            column_names=column_names,
+            desired_resolution=data["desired_resolution"],
+            return_pyarrow=args["return_pyarrow"],
+            arrow_format=args["arrow_format"],
+            ipc_compress=args["ipc_compress"],
+        )
+
+
+@client_bp.expect(query_parser)
+@client_bp.route("/datastack/<string:datastack_name>/views/<string:view_name>/query")
+class LiveViewQuery(Resource):
+    method_decorators = [
+        validate_datastack,
+        limit_by_category("query", endpoint="LiveViewQuery"),
+        auth_requires_permission("view", table_arg="datastack_name"),
+    ]
+
+    @client_bp.doc("live_view_query", security="apikey")
+    @accepts("LiveViewQuerySchema", schema=LiveViewQuerySchema, api=client_bp)
+    def post(
+        self,
+        datastack_name: str,
+        view_name: str,
+        version: int = 0,
+        target_datastack: str = None,
+        target_version: int = None,
+    ):
+        """query a view at a timestamp, with root ids as of that timestamp
+
+        Args:
+            datastack_name (str): datastack name
+            view_name (str): view name
+
+        Payload:
+        As the versioned view query, plus "timestamp" (required) and "live_live" (default
+        true: include annotation changes made after the frozen version). Filters are keyed
+        by the view's name. The view must be live_compatible.
+        {
+            "timestamp": "2026-12-01T00:00:00Z",
+            "live_live": true,
+            "filter_in_dict": {"view_name": {"pt_root_id": [864691135000000000]}},
+            "select_columns": ["id", "pt_root_id"],
+            "limit": 200000,
+            "desired_resolution": [4, 4, 40]
+        }
+        Returns:
+            pyarrow.buffer: a series of bytes that can be deserialized using pyarrow.deserialize
+        """
+        args = query_parser.parse_args()
+        data = request.parsed_obj
+        try:
+            df, column_names, warnings = assemble_live_view_dataframe(datastack_name, view_name, data, args)
+        except werkzeug.exceptions.HTTPException as e:
+            # the namespace's error handlers turn these into 500s; this endpoint's 400 (bad
+            # request), 404 (no such view) and 501 (needs recompute) each mean something
+            return {"code": e.code, "message": e.description}, e.code
         return create_query_response(
             df,
             warnings=warnings,

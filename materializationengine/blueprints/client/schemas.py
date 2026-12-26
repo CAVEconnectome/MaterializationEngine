@@ -65,6 +65,34 @@ class V2QuerySchema(Schema):
     )
 
 
+class LiveViewQuerySchema(Schema):
+    """A view queried at a timestamp (POST /datastack/<ds>/views/<view>/query). Filters are
+    keyed by the view's name; select_columns is a list of the view's columns."""
+
+    timestamp = fields.AwareDateTime(
+        default_timezone=datetime.timezone.utc, required=True
+    )
+    # include annotation changes made after the frozen version (as the table live query
+    # does); False: the frozen version's rows, with root ids moved to the timestamp
+    live_live = fields.Boolean(required=False)
+    filter_in_dict = fields.Dict()
+    filter_out_dict = fields.Dict()
+    filter_notin_dict = fields.Dict()
+    filter_equal_dict = fields.Dict()
+    filter_greater_dict = fields.Dict()
+    filter_less_dict = fields.Dict()
+    filter_greater_equal_dict = fields.Dict()
+    filter_less_equal_dict = fields.Dict()
+    filter_spatial_dict = fields.Dict()
+    filter_regex_dict = fields.Dict(required=False)
+    select_columns = fields.List(fields.Str)
+    offset = fields.Integer()
+    limit = fields.Integer()
+    desired_resolution = fields.List(
+        fields.Float, validate=Length(equal=3), required=False
+    )
+
+
 class SimpleQuerySchema(Schema):
     filter_in_dict = fields.Dict()
     filter_notin_dict = fields.Dict()

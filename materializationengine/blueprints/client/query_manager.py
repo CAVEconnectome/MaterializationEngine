@@ -296,6 +296,12 @@ class QueryManager:
         )
         self._filters.append((get_column(model, column_name).in_(value),))
 
+    def apply_notin_filter(self, table_name, column_name, value):
+        model = self._find_relevant_model(
+            table_name=table_name, column_name=column_name
+        )
+        self._filters.append((get_column(model, column_name).notin_(value),))
+
     def apply_notequal_filter(self, table_name, column_name, value):
         model = self._find_relevant_model(
             table_name=table_name, column_name=column_name
