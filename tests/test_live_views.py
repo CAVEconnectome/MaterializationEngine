@@ -134,11 +134,21 @@ def api(test_app, monkeypatch, datastack):
     modified = {}
     monkeypatch.setattr(live_views, "tables_last_modified",
                         lambda av, tables: {t: modified.get(t, V1 - datetime.timedelta(days=1)) for t in tables})
+    # these tables have no annotation metadata, so the recompute engine can't read them here
+    # (tests/test_view_recompute.py runs it for real): record that a query was sent to it
+    client_recomputed = []
+
+    def fake_recompute(ds, view, user_data, args, inputs, pcg, md, live_live, counts):
+        client_recomputed.append((view, live_live))
+        return pd.DataFrame({"recomputed": [1]}), {view: {"recomputed": "recomputed"}}, []
+
+    monkeypatch.setattr(live_views, "recompute_view", fake_recompute)
     for cache in (live_views.production_view_inputs, live_views.frozen_view_definitions,
                   live_views.production_view_metadata):
         cache.cache.clear()
     client = test_app.application.test_client()
     client.modified = modified
+    client.recomputed = client_recomputed
     return client
 
 
@@ -152,7 +162,9 @@ def query(api, datastack, view, payload, status=200):
     if status != 200:
         return r.get_json() or {}
     with pa.ipc.open_stream(r.get_data()) as reader:
-        return reader.read_all().to_pandas()
+        df = reader.read_all().to_pandas()
+    df.attrs["warnings"] = " ".join(r.headers.get_all("Warning"))
+    return df
 
 
 class TestRerootPath:
@@ -188,19 +200,21 @@ class TestRerootPath:
 
 
 class TestRouting:
-    def test_root_dependent_view_needs_recompute(self, api, datastack):
-        r = query(api, datastack, "syn_in_degree", {}, status=501)
-        assert "GROUP BY" in r["message"]
+    def test_root_dependent_view_is_recomputed(self, api, datastack):
+        df = query(api, datastack, "syn_in_degree", {})
+        assert list(df.columns) == ["recomputed"] and api.recomputed == [("syn_in_degree", True)]
+        assert "GROUP BY" in df.attrs["warnings"]
 
-    def test_redefined_view_needs_recompute(self, api, datastack):
-        r = query(api, datastack, "syn_big", {}, status=501)
-        assert "redefined" in r["message"]
+    def test_redefined_view_is_recomputed(self, api, datastack):
+        df = query(api, datastack, "syn_big", {})
+        assert "redefined" in df.attrs["warnings"]
 
-    def test_changed_table_needs_recompute_only_for_live_live(self, api, datastack):
+    def test_changed_table_is_recomputed_only_for_live_live(self, api, datastack):
         api.modified["syn_tag"] = datetime.datetime(2026, 8, 1)
-        r = query(api, datastack, "syn_tagged", {}, status=501)
-        assert "syn_tag" in r["message"]
+        df = query(api, datastack, "syn_tagged", {})
+        assert "syn_tag" in df.attrs["warnings"] and api.recomputed == [("syn_tagged", True)]
         assert len(query(api, datastack, "syn_tagged", {"live_live": False})) == 5
+        assert len(api.recomputed) == 1
 
     def test_view_not_live_compatible(self, api, datastack):
         r = query(api, datastack, "syn_not_live", {}, status=400)

@@ -8,8 +8,9 @@ the view can be moved to the timestamp:
   frozen version's copy of the view is queried with the root filters mapped to the version
   (remap_query), its root ids are looked up again at the timestamp (update_rootids), and the
   filters applied to the result (apply_filters), as the table live query does.
-- recompute: needs the view's SQL run over base tables moved to the timestamp, which later
-  phases add; refused here with the reason.
+- recompute: the view's SQL run in DuckDB over every table under it, each moved to the
+  timestamp (view_recompute). Tables are read whole for now, so one with more rows than
+  VIEW_LIVE_FULL_FETCH_MAX_ROWS is refused (400) with the reason.
 
 The reroot path is only right when the frozen copy says what production's definition says
 (definitions_equivalent), and, for a live-live query, when no table under the view changed
@@ -34,9 +35,11 @@ from materializationengine.blueprints.client.new_query import remap_query, updat
 from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.utils import update_notice_text_warnings
 from materializationengine.blueprints.client.view_defs import lake_columns, table_columns, view_definitions
+from materializationengine.blueprints.client.view_recompute import TableTooLarge, ViewNotSupported, recompute_view
 from materializationengine.chunkedgraph_gateway import chunkedgraph_cache
 from materializationengine.database import db_manager
 from materializationengine.info_client import get_relevant_datastack_info
+from materializationengine.models import MaterializedMetadata
 from materializationengine.request_db import request_db_session
 
 FILTER_KEYS = (
@@ -51,7 +54,6 @@ FILTER_KEYS = (
     "filter_regex_dict",
 )
 
-RECOMPUTE_NOT_AVAILABLE = 501
 
 
 class ViewInputs:
@@ -98,6 +100,14 @@ def tables_last_modified(aligned_volume: str, tables) -> Dict[str, object]:
             md = db.database.get_table_metadata(table)
             out[table] = md.get("last_modified") if md else None
     return out
+
+
+def frozen_row_counts(mat_db_name: str, tables) -> Dict[str, Optional[int]]:
+    """Rows of each table in the frozen version (tables it lacks are left out)."""
+    with db_manager.session_scope(mat_db_name) as session:
+        rows = (session.query(MaterializedMetadata.table_name, MaterializedMetadata.row_count)
+                .filter(MaterializedMetadata.table_name.in_(list(tables))).all())
+    return {t: n for t, n in rows}
 
 
 def _changed_tables(aligned_volume: str, tables, live_version: LiveVersion, timestamp) -> List[str]:
@@ -166,10 +176,21 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
     live_version = resolve_live_version(datastack_name, user_data)
     live_live = user_data.get("live_live", True)
     path, why = choose_path(profile, inputs, live_version, pcg, aligned_volume, user_data["timestamp"], live_live)
-    if path != va.REROOT:
-        abort(RECOMPUTE_NOT_AVAILABLE,
-              f"view {view_name} has to be recomputed at the timestamp, which isn't available yet: {why}")
-    return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    if path == va.REROOT:
+        return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    try:
+        df, column_names, warnings = recompute_view(
+            datastack_name, view_name, user_data, args, inputs, pcg, md, live_live,
+            lambda tables: frozen_row_counts(live_version.mat_db_name, tables))
+    except TableTooLarge as e:
+        abort(400, f"view {view_name} has to be recomputed at the timestamp ({why}), but {e}; "
+                   "filtering on a root id will be supported later")
+    except ViewNotSupported as e:
+        abort(400, f"view {view_name} can't be recomputed at a timestamp: {e}")
+    except KeyError as e:
+        abort(400, f"column {e.args[0]} is not in view {view_name}")
+    warnings.append(f"view {view_name} was recomputed at the timestamp: {why}")
+    return df, column_names, update_notice_text_warnings(md, warnings, view_name)
 
 
 def _rerooted_view(view_name, user_data, args, profile, live_version: LiveVersion, md):

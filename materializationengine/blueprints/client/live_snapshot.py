@@ -243,12 +243,14 @@ def snapshot_table_at(datastack_name: str, user_data: dict, *, allow_invalid_roo
                       allow_missing_lookups: bool = True, random_sample: Optional[float] = None,
                       direct_sql_pandas: bool = False, live_live: bool = True,
                       source: Optional[FrozenSource] = None, max_rows: Optional[int] = None,
-                      cg_client=None) -> Snapshot:
+                      cg_client=None, allow_empty: bool = False) -> Snapshot:
     """user_data["table"]'s rows at user_data["timestamp"] that match user_data's filters.
 
     user_data is a table live query's payload (V2QuerySchema). live_live: include production's
     changes after the version. max_rows: raise SnapshotTooLarge rather than return a
-    truncated table (user_data["limit"] is then ignored)."""
+    truncated table (user_data["limit"] is then ignored). allow_empty: a table with no rows at
+    all (not in the version, nothing in production) gives a Snapshot whose df is None, where
+    the table live query answers 400."""
     source = source or PostgresFrozenSource(direct_sql_pandas=direct_sql_pandas)
     if max_rows is not None:
         user_data["limit"] = max_rows + 1
@@ -289,6 +291,9 @@ def snapshot_table_at(datastack_name: str, user_data: dict, *, allow_invalid_roo
         for df in (mat_df, prod_df):
             if df is not None and len(df) > max_rows:
                 raise SnapshotTooLarge(f"{user_data['table']} has more than {max_rows} matching rows")
+
+    if allow_empty and mat_df is None and prod_df is None:
+        return Snapshot(None, {}, live_version)
 
     # one reroot for both, when they share a segmentation (they do unless a public
     # datastack's version reads its private parent's)

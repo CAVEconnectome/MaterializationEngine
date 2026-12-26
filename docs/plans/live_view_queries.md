@@ -149,6 +149,21 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 **Review focus:** behavior-preserving refactor of the hottest endpoint (SkeletonService saturates it). Kept separate so it can be reviewed and rolled back alone.
 
 ### Phase 4: Recompute engine, small tables fetched whole
+**Status:** implemented on branch `live-views/4-recompute`. Deviations and findings:
+- New `blueprints/client/view_recompute.py`. `run_view_sql` (DuckDB over DataFrames), `lake_frame` and `finish_view_frame` are pure; `recompute_view` handles the server side. `live_views` sends every RECOMPUTE route there; the 501 is gone. A recomputed response carries a `Warning` saying why the view was recomputed.
+- Snapshots are read at each table's own resolution, so the view's SQL sees the positions Postgres stores. Spatial filters compare in the view's voxels, as Postgres does; positions are then scaled from the view's `analysisviews` resolution to `desired_resolution`.
+- The size check runs before any fetch, against the version's `materializedmetadata.row_count`. `snapshot_table_at(max_rows=...)` is a second guard (it catches tables added after the version). Both answer 400 naming the table. `VIEW_LIVE_FULL_FETCH_MAX_ROWS` (env var as well, default 1,000,000) sets the limit.
+- `snapshot_table_at(allow_empty=True)`: a table with no rows yet gives an empty lake instead of the table query's 400.
+- A snapshot doesn't carry the CRUD columns. In the lake, `valid` is true and `deleted` and `superceded_id` are null, which is their value at T for a row alive at T. **`created` is null**: neither the frozen merged tables nor `combine_queries` keep it. A view whose SQL uses `created` will be wrong on this path. Not seen in minnie's views.
+- Each table is rerooted in its own snapshot (one batched lookup per table, not one for the whole view); this can be batched across tables later.
+- Base-table read permissions are still not checked, as in Phase 2.
+- Tests: pure unit tests, plus `tests/test_view_recompute.py`, which runs end to end on the frozen test datastack:
+  - parity with the production Postgres view at the version, for a GROUP BY view and a view with an unpaired `orig_root_id`;
+  - merged roots counted together;
+  - a live-live query going back through production's changes, versus a live-only one;
+  - the size refusal.
+- The Phase 2 routing tests now stub the engine and check the reason for recomputing.
+
 **Deliverables**
 - New `blueprints/client/view_recompute.py`:
   1. `lake_sql(view, prod_defs, columns, pcg, points, dialect="duckdb")`, with definitions and column lists from production. A base table missing from the chosen version is snapshotted from production alone.
