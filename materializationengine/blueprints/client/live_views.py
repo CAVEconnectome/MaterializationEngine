@@ -9,14 +9,15 @@ the view can be moved to the timestamp:
   (remap_query), its root ids are looked up again at the timestamp (update_rootids), and the
   filters applied to the result (apply_filters), as the table live query does.
 - recompute: the view's SQL run in DuckDB over every table under it, each moved to the
-  timestamp (view_recompute). Tables are read whole for now, so one with more rows than
-  VIEW_LIVE_FULL_FETCH_MAX_ROWS is refused (400) with the reason.
+  timestamp (view_recompute). Large tables are read only where the query's filters reach
+  them (view_pushdown), and the query is refused (400) if they don't.
 
 The reroot path is only right when the frozen copy says what production's definition says
 (definitions_equivalent), and, for a live-live query, when no table under the view changed
 after the version: those cases go to recompute too.
 """
 
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -36,7 +37,13 @@ from materializationengine.blueprints.client.new_query import remap_query, updat
 from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.utils import update_notice_text_warnings
 from materializationengine.blueprints.client.view_defs import lake_types, table_columns, view_definitions
-from materializationengine.blueprints.client.view_recompute import TableTooLarge, ViewNotSupported, recompute_view
+from materializationengine.blueprints.client.view_recompute import (
+    TableTooLarge,
+    ViewNotSupported,
+    plan_recompute,
+    recompute_view,
+    refusal,
+)
 from materializationengine.chunkedgraph_gateway import chunkedgraph_cache
 from materializationengine.database import db_manager
 from materializationengine.info_client import get_relevant_datastack_info
@@ -179,8 +186,22 @@ def _check_roots(user_data: dict, view_name: str, cg_client, allow_invalid: bool
     return [message]
 
 
-def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data: dict, args: dict):
-    """The view's rows at user_data["timestamp"]: (df, column_names, warnings)."""
+@dataclass
+class _Prepared:
+    """A checked query and how it will be answered."""
+
+    path: str
+    why: str
+    md: dict
+    pcg: str
+    inputs: ViewInputs
+    profile: va.ViewLiveProfile
+    live_version: LiveVersion
+    live_live: bool
+
+
+def _prepare(datastack_name: str, view_name: str, user_data: dict) -> _Prepared:
+    """Check the query, fill in its defaults (in place), and choose its path."""
     if "filter_notin_dict" in user_data and "filter_out_dict" not in user_data:
         user_data["filter_out_dict"] = user_data.pop("filter_notin_dict")
     _check_filter_tables(user_data, view_name)
@@ -206,8 +227,35 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
     live_version = resolve_live_version(datastack_name, user_data)
     live_live = user_data.get("live_live", True)
     path, why = choose_path(profile, inputs, live_version, pcg, aligned_volume, user_data["timestamp"], live_live)
-    if path == va.REROOT:
-        return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    return _Prepared(path, why, md, pcg, inputs, profile, live_version, live_live)
+
+
+def explain_live_view(datastack_name: str, view_name: str, user_data: dict) -> dict:
+    """How the query would be answered, without reading any rows: the path and why, and for a
+    recomputed view how each table under it would be read."""
+    q = _prepare(datastack_name, view_name, user_data)
+    out = {"view": view_name, "path": q.path, "reason": q.why, "version": q.live_version.version,
+           "timestamp": user_data["timestamp"].isoformat(), "live_live": q.live_live}
+    if q.path == va.REROOT:
+        return out
+    max_rows = current_app.config.get("VIEW_LIVE_FULL_FETCH_MAX_ROWS", 1_000_000)
+    try:
+        plan = plan_recompute(view_name, user_data, q.inputs, q.pcg,
+                              lambda tables: frozen_row_counts(q.live_version.mat_db_name, tables), max_rows)
+    except ViewNotSupported as e:
+        abort(400, f"view {view_name} can't be recomputed at a timestamp: {e}")
+    out["tables"] = [f.describe() for f in plan.fetches]
+    if plan.refused:
+        out["refused"] = refusal(view_name, plan, q.inputs, q.pcg, max_rows)
+    return out
+
+
+def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data: dict, args: dict):
+    """The view's rows at user_data["timestamp"]: (df, column_names, warnings)."""
+    q = _prepare(datastack_name, view_name, user_data)
+    md, pcg, inputs, live_version, live_live, why = q.md, q.pcg, q.inputs, q.live_version, q.live_live, q.why
+    if q.path == va.REROOT:
+        return _rerooted_view(view_name, user_data, args, q.profile, live_version, md)
     root_warnings = _check_roots(user_data, view_name, chunkedgraph_cache.get_client(live_version.pcg_table_name),
                                  args.get("allow_invalid_root_ids", False))
     try:
@@ -215,8 +263,7 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
             datastack_name, view_name, user_data, args, inputs, pcg, md, live_live,
             lambda tables: frozen_row_counts(live_version.mat_db_name, tables))
     except TableTooLarge as e:
-        abort(400, f"view {view_name} has to be recomputed at the timestamp ({why}), but {e}; "
-                   "filtering on a root id will be supported later")
+        abort(400, f"view {view_name} has to be recomputed at the timestamp ({why}), but {e}")
     except ViewNotSupported as e:
         abort(400, f"view {view_name} can't be recomputed at a timestamp: {e}")
     except KeyError as e:

@@ -274,6 +274,15 @@ def _schema(lake_columns: Dict[str, Iterable[str]]) -> Dict[str, Dict[str, str]]
     return {t: {c: "BIGINT" for c in cols} for t, cols in lake_columns.items()}
 
 
+def qualified_view(name: str, definitions: Dict[str, str], lake_columns: Dict[str, Iterable[str]], pcg: str,
+                   points: Set[str]) -> Tuple[exp.Expression, Set[str]]:
+    """The view expanded to base tables with every column qualified by its source, and those
+    tables. Raises lake_views.ViewNotSupported or a sqlglot error."""
+    tree, tables = lv.expand_view(name, definitions, lake_columns, pcg, points)
+    return qualify(tree, schema=_schema(lake_columns), dialect="duckdb", quote_identifiers=False,
+                   validate_qualify_columns=True), tables
+
+
 def analyze_view(name: str, definitions: Dict[str, str], lake_columns: Dict[str, Iterable[str]], pcg: str,
                  points: Optional[Set[str]] = None) -> ViewLiveProfile:
     """The view's live profile. definitions: every view's pg_get_viewdef text, by name.
@@ -286,9 +295,7 @@ def analyze_view(name: str, definitions: Dict[str, str], lake_columns: Dict[str,
     if points is None:
         points = lv.point_names({}, lake_columns)
     try:
-        tree, tables = lv.expand_view(name, definitions, lake_columns, pcg, points)
-        tree = qualify(tree, schema=_schema(lake_columns), dialect="duckdb", quote_identifiers=False,
-                       validate_qualify_columns=True)
+        tree, tables = qualified_view(name, definitions, lake_columns, pcg, points)
         root = build_scope(tree)
     except lv.ViewNotSupported as e:
         return ViewLiveProfile(name, UNSUPPORTED, str(e))

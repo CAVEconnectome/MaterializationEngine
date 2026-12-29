@@ -181,6 +181,19 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
   - Live-live: a nucleus added after the version shows up.
 
 ### Phase 5: Filter pushdown and semi-join planner (large tables)
+**Status:** implemented on branch `live-views/5-pushdown`. Deviations and findings:
+- New `blueprints/client/view_pushdown.py` (pure). Its docstring states the rules. A filter on the view becomes a *demand* on a query block ("only rows with this column in these values matter") that moves down to the tables. It doesn't use equivalence classes: a LEFT JOIN carries a demand one way only, which a class can't express.
+- A table read in several places is fetched once per distinct demand, and the rows are put together by id. If any place needs every row, the table is read whole (when it has at most `VIEW_LIVE_FULL_FETCH_MAX_ROWS` rows).
+- Order of fetches: tables reached by the query's own values, then those reached by the keys of a table already narrowed, then small tables whole, then large tables by the keys of those. What is left is refused with a 400 that names the view columns that would help.
+- Pushed: equal and in filters with integer values on `id` and `*_id` columns. All other filters still run on the result only.
+- Semi-joins use annotation ids (`id`, `target_id`), never root ids: each root would have to be mapped to the version, and root 0 can't be asked for. At most `VIEW_LIVE_MAX_JOIN_KEYS` (default 100,000) ids are sent. Past that a small table is read whole and a large one refused.
+- `?explain=true` returns json: path, reason, version, and how each table would be read. It reads no rows.
+- With minnie's definitions, and synapses and the target predictions taken as too large to read whole, every view with a root column can be filtered on each of its root columns. `synapse_target_predictions_ssa_mv` can't be recomputed: no filter on it narrows the predictions table. It has no root columns, so it normally takes the reroot path.
+- The bugs the property test found in earlier phases are fixed in those phases (see their notes).
+- Existing trap in `map_filters`, left alone: with `allow_invalid_root_ids` it also filters *non-root* columns' values against the root list. The recompute path avoids it by checking roots first.
+- Tests: `tests/test_view_pushdown.py` compares reading by plan with reading everything, on random data and filters, for minnie's 21 views and 41 synthetic ones. `PUSHDOWN_CASES` sets the number of cases.
+- Not measured yet: speed against a real minnie database.
+
 **Deliverables**
 - New `blueprints/client/view_pushdown.py`. It works on the expanded, `qualify`'d tree:
   - Build root equivalence classes, using the rules in Context: passthrough, GROUP BY key, equi-join on root, IN-subquery on root, PARTITION BY, `<>` filters. Stop at COALESCE and computed expressions.

@@ -42,7 +42,7 @@ from materializationengine.blueprints.client.common import (
 )
 from materializationengine.blueprints.client.datastack import validate_datastack
 from materializationengine.blueprints.client.live_snapshot import snapshot_table_at
-from materializationengine.blueprints.client.live_views import assemble_live_view_dataframe
+from materializationengine.blueprints.client.live_views import assemble_live_view_dataframe, explain_live_view
 from materializationengine.blueprints.client.live_common import get_closest_versions
 from materializationengine.blueprints.client.precomputed import AnnotationWriter
 from materializationengine.blueprints.client.query_manager import QueryManager
@@ -222,6 +222,16 @@ query_parser.add_argument(
           if False it will fall back to the csv streaming method. \
           which is prone to mangling types. \
           CAVEclient>=8.0.0 should set this to True",
+)
+
+live_view_parser = query_parser.copy()
+live_view_parser.add_argument(
+    "explain",
+    type=inputs.boolean,
+    default=False,
+    required=False,
+    location="args",
+    help="return, as json, how the query would be answered instead of its rows",
 )
 
 query_seg_prop_parser = reqparse.RequestParser()
@@ -2942,7 +2952,7 @@ class ViewQuery(Resource):
         )
 
 
-@client_bp.expect(query_parser)
+@client_bp.expect(live_view_parser)
 @client_bp.route("/datastack/<string:datastack_name>/views/<string:view_name>/query")
 class LiveViewQuery(Resource):
     method_decorators = [
@@ -2979,16 +2989,21 @@ class LiveViewQuery(Resource):
             "limit": 200000,
             "desired_resolution": [4, 4, 40]
         }
+        With ?explain=true the answer is json saying how the query would be answered: the
+        path (reroot or recompute), why, and which rows of each table would be read.
+
         Returns:
             pyarrow.buffer: a series of bytes that can be deserialized using pyarrow.deserialize
         """
-        args = query_parser.parse_args()
+        args = live_view_parser.parse_args()
         data = request.parsed_obj
         try:
+            if args["explain"]:
+                return explain_live_view(datastack_name, view_name, data)
             df, column_names, warnings = assemble_live_view_dataframe(datastack_name, view_name, data, args)
         except werkzeug.exceptions.HTTPException as e:
             # the namespace's error handlers turn these into 500s; this endpoint's 400 (bad
-            # request), 404 (no such view) and 501 (needs recompute) each mean something
+            # request, or one that would read too much) and 404 (no such view) each mean something
             return {"code": e.code, "message": e.description}, e.code
         return create_query_response(
             df,
