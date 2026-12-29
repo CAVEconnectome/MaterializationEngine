@@ -8,8 +8,9 @@ the view can be moved to the timestamp:
   frozen version's copy of the view is queried with the root filters mapped to the version
   (remap_query), its root ids are looked up again at the timestamp (update_rootids), and the
   filters applied to the result (apply_filters), as the table live query does.
-- recompute: needs the view's SQL run over base tables moved to the timestamp, which later
-  phases add; refused here with the reason.
+- recompute: the view's SQL run in DuckDB over every table under it, each moved to the
+  timestamp (view_recompute). Tables are read whole for now, so one with more rows than
+  VIEW_LIVE_FULL_FETCH_MAX_ROWS is refused (400) with the reason.
 
 The reroot path is only right when the frozen copy says what production's definition says
 (definitions_equivalent), and, for a live-live query, when no table under the view changed
@@ -18,6 +19,7 @@ after the version: those cases go to recompute too.
 
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pytz
 from cachetools import LRUCache, TTLCache, cached
 from flask import abort, current_app
@@ -33,10 +35,12 @@ from materializationengine.blueprints.client.live_common import (
 from materializationengine.blueprints.client.new_query import remap_query, update_rootids
 from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.utils import update_notice_text_warnings
-from materializationengine.blueprints.client.view_defs import lake_columns, table_columns, view_definitions
+from materializationengine.blueprints.client.view_defs import lake_types, table_columns, view_definitions
+from materializationengine.blueprints.client.view_recompute import TableTooLarge, ViewNotSupported, recompute_view
 from materializationengine.chunkedgraph_gateway import chunkedgraph_cache
 from materializationengine.database import db_manager
 from materializationengine.info_client import get_relevant_datastack_info
+from materializationengine.models import MaterializedMetadata
 from materializationengine.request_db import request_db_session
 
 FILTER_KEYS = (
@@ -51,18 +55,18 @@ FILTER_KEYS = (
     "filter_regex_dict",
 )
 
-RECOMPUTE_NOT_AVAILABLE = 501
 
 
 class ViewInputs:
     """A database's view definitions and its base tables' columns, as the analysis takes them."""
 
     def __init__(self, definitions: Dict[str, str], view_columns: Dict[str, List[Dict]],
-                 lake_cols: Dict[str, List[str]]):
+                 types: Dict[str, Dict[str, str]]):
         self.definitions = definitions
         self.view_columns = view_columns
-        self.lake_columns = lake_cols
-        self.points = point_names(view_columns, lake_cols)
+        self.lake_types = types  # table -> {column: Postgres type}
+        self.lake_columns = {t: list(cols) for t, cols in types.items()}
+        self.points = point_names(view_columns, self.lake_columns)
 
 
 # production changes (views get redefined, tables added): read it again every few minutes
@@ -70,7 +74,7 @@ class ViewInputs:
 def production_view_inputs(aligned_volume: str, pcg: str) -> ViewInputs:
     engine = db_manager.get_engine(aligned_volume)
     defs, cols = view_definitions(engine)
-    return ViewInputs(defs, cols, lake_columns(table_columns(engine), pcg))
+    return ViewInputs(defs, cols, lake_types(table_columns(engine), pcg))
 
 
 # a frozen version doesn't change
@@ -98,6 +102,14 @@ def tables_last_modified(aligned_volume: str, tables) -> Dict[str, object]:
             md = db.database.get_table_metadata(table)
             out[table] = md.get("last_modified") if md else None
     return out
+
+
+def frozen_row_counts(mat_db_name: str, tables) -> Dict[str, Optional[int]]:
+    """Rows of each table in the frozen version (tables it lacks are left out)."""
+    with db_manager.session_scope(mat_db_name) as session:
+        rows = (session.query(MaterializedMetadata.table_name, MaterializedMetadata.row_count)
+                .filter(MaterializedMetadata.table_name.in_(list(tables))).all())
+    return {t: n for t, n in rows}
 
 
 def _changed_tables(aligned_volume: str, tables, live_version: LiveVersion, timestamp) -> List[str]:
@@ -139,6 +151,34 @@ def _check_filter_tables(user_data: dict, view_name: str) -> None:
                 abort(400, f"{key} names {table}; filters of a view query are keyed by the view's name, {view_name}")
 
 
+def _check_roots(user_data: dict, view_name: str, cg_client, allow_invalid: bool) -> List[str]:
+    """Refuse root ids that aren't current at the timestamp, as the table live query does, or
+    (allow_invalid) drop them from the equal and in filters: no row has them. Returns warnings."""
+    found = {}
+    for key in ("filter_in_dict", "filter_equal_dict"):  # equal last: see below
+        for column, value in ((user_data.get(key) or {}).get(view_name) or {}).items():
+            if column.endswith(va.ROOT_SUFFIX):
+                found[key, column] = list(value) if isinstance(value, (list, tuple)) else [value]
+    roots = np.unique([int(r) for values in found.values() for r in values]).astype(np.int64)
+    if not len(roots):
+        return []
+    invalid = roots[~np.asarray(cg_client.is_latest_roots(roots, timestamp=user_data["timestamp"]), dtype=bool)]
+    if not len(invalid):
+        return []
+    message = f"Some root_ids passed are not valid at the query timestamp: {invalid.tolist()}"
+    if not allow_invalid:
+        abort(400, message)
+    gone = set(invalid.tolist())
+    for (key, column), values in found.items():
+        kept = [r for r in values if int(r) not in gone]
+        if len(kept) == len(values):
+            continue
+        user_data[key][view_name].pop(column)
+        # an equal filter on an invalid root matches nothing, whatever the in filter says
+        user_data.setdefault("filter_in_dict", {}).setdefault(view_name, {})[column] = kept
+    return [message]
+
+
 def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data: dict, args: dict):
     """The view's rows at user_data["timestamp"]: (df, column_names, warnings)."""
     if "filter_notin_dict" in user_data and "filter_out_dict" not in user_data:
@@ -166,10 +206,24 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
     live_version = resolve_live_version(datastack_name, user_data)
     live_live = user_data.get("live_live", True)
     path, why = choose_path(profile, inputs, live_version, pcg, aligned_volume, user_data["timestamp"], live_live)
-    if path != va.REROOT:
-        abort(RECOMPUTE_NOT_AVAILABLE,
-              f"view {view_name} has to be recomputed at the timestamp, which isn't available yet: {why}")
-    return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    if path == va.REROOT:
+        return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    root_warnings = _check_roots(user_data, view_name, chunkedgraph_cache.get_client(live_version.pcg_table_name),
+                                 args.get("allow_invalid_root_ids", False))
+    try:
+        df, column_names, warnings = recompute_view(
+            datastack_name, view_name, user_data, args, inputs, pcg, md, live_live,
+            lambda tables: frozen_row_counts(live_version.mat_db_name, tables))
+    except TableTooLarge as e:
+        abort(400, f"view {view_name} has to be recomputed at the timestamp ({why}), but {e}; "
+                   "filtering on a root id will be supported later")
+    except ViewNotSupported as e:
+        abort(400, f"view {view_name} can't be recomputed at a timestamp: {e}")
+    except KeyError as e:
+        abort(400, f"column {e.args[0]} is not in view {view_name}")
+    warnings = root_warnings + warnings
+    warnings.append(f"view {view_name} was recomputed at the timestamp: {why}")
+    return df, column_names, update_notice_text_warnings(md, warnings, view_name)
 
 
 def _rerooted_view(view_name, user_data, args, profile, live_version: LiveVersion, md):

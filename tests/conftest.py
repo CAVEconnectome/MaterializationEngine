@@ -261,6 +261,7 @@ def pytest_collection_modifyitems(session, config, items):
         "TestQueryEndpointParity",
         "TestLiveTableQuery",
         "TestSnapshot",
+        "TestViewRecompute",
     ]
 
     # filter items and remove non-class based tests
