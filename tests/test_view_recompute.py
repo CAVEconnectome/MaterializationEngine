@@ -111,10 +111,10 @@ def read_sql(engine, sql):
         return pd.DataFrame(result.fetchall(), columns=list(result.keys()))
 
 
-def query(api, view, payload, status=200):
+def query(api, view, payload, status=200, **params):
     r = api.post(f"/materialize/api/v3/datastack/{DATASTACK}/views/{view}/query",
                  query_string={"return_pyarrow": "True", "arrow_format": "True", "split_positions": "True",
-                               "direct_sql_pandas": "True"},
+                               "direct_sql_pandas": "True", **params},
                  data=json.dumps(payload, default=str), headers={"Content-Type": "application/json"})
     assert r.status_code == status, r.get_data()[:800]
     if status != 200:
@@ -174,6 +174,23 @@ class TestViewRecompute:
         test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = 2
         r = query(views, "rc_in_degree", {"timestamp": self.after(views)}, status=400)
         assert TABLE in r["message"] and "more than the 2" in r["message"]
+
+    def test_a_root_that_is_no_longer_one_is_refused(self, views):
+        want = frozen(views)
+        sv_to_root = {}
+        for side in ("pre", "post"):
+            sv_to_root.update(zip(want[f"{side}_pt_supervoxel_id"], want[f"{side}_pt_root_id"]))
+        merged = want["post_pt_root_id"].unique()[:2].tolist()
+        views.use_cg(MergeCG(sv_to_root, merged))
+        old = {"timestamp": self.after(views), "filter_equal_dict": {"rc_in_degree": {"post_pt_root_id": merged[0]}}}
+        assert str(merged[0]) in query(views, "rc_in_degree", old, status=400)["message"]
+        df = query(views, "rc_in_degree", old, allow_invalid_root_ids="True")
+        assert len(df) == 0 and str(merged[0]) in df.attrs["warnings"]
+        # the valid roots of an in filter still count
+        both = {"timestamp": self.after(views),
+                "filter_in_dict": {"rc_in_degree": {"post_pt_root_id": [merged[0], MERGED]}}}
+        df = query(views, "rc_in_degree", both, allow_invalid_root_ids="True")
+        assert df["post_pt_root_id"].tolist() == [MERGED] and str(merged[0]) in df.attrs["warnings"]
 
     def test_unknown_column_is_refused(self, views):
         views.use_cg(IdentityCG())

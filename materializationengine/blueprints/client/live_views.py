@@ -19,6 +19,7 @@ after the version: those cases go to recompute too.
 
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pytz
 from cachetools import LRUCache, TTLCache, cached
 from flask import abort, current_app
@@ -150,6 +151,34 @@ def _check_filter_tables(user_data: dict, view_name: str) -> None:
                 abort(400, f"{key} names {table}; filters of a view query are keyed by the view's name, {view_name}")
 
 
+def _check_roots(user_data: dict, view_name: str, cg_client, allow_invalid: bool) -> List[str]:
+    """Refuse root ids that aren't current at the timestamp, as the table live query does, or
+    (allow_invalid) drop them from the equal and in filters: no row has them. Returns warnings."""
+    found = {}
+    for key in ("filter_in_dict", "filter_equal_dict"):  # equal last: see below
+        for column, value in ((user_data.get(key) or {}).get(view_name) or {}).items():
+            if column.endswith(va.ROOT_SUFFIX):
+                found[key, column] = list(value) if isinstance(value, (list, tuple)) else [value]
+    roots = np.unique([int(r) for values in found.values() for r in values]).astype(np.int64)
+    if not len(roots):
+        return []
+    invalid = roots[~np.asarray(cg_client.is_latest_roots(roots, timestamp=user_data["timestamp"]), dtype=bool)]
+    if not len(invalid):
+        return []
+    message = f"Some root_ids passed are not valid at the query timestamp: {invalid.tolist()}"
+    if not allow_invalid:
+        abort(400, message)
+    gone = set(invalid.tolist())
+    for (key, column), values in found.items():
+        kept = [r for r in values if int(r) not in gone]
+        if len(kept) == len(values):
+            continue
+        user_data[key][view_name].pop(column)
+        # an equal filter on an invalid root matches nothing, whatever the in filter says
+        user_data.setdefault("filter_in_dict", {}).setdefault(view_name, {})[column] = kept
+    return [message]
+
+
 def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data: dict, args: dict):
     """The view's rows at user_data["timestamp"]: (df, column_names, warnings)."""
     if "filter_notin_dict" in user_data and "filter_out_dict" not in user_data:
@@ -179,6 +208,8 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
     path, why = choose_path(profile, inputs, live_version, pcg, aligned_volume, user_data["timestamp"], live_live)
     if path == va.REROOT:
         return _rerooted_view(view_name, user_data, args, profile, live_version, md)
+    root_warnings = _check_roots(user_data, view_name, chunkedgraph_cache.get_client(live_version.pcg_table_name),
+                                 args.get("allow_invalid_root_ids", False))
     try:
         df, column_names, warnings = recompute_view(
             datastack_name, view_name, user_data, args, inputs, pcg, md, live_live,
@@ -190,6 +221,7 @@ def assemble_live_view_dataframe(datastack_name: str, view_name: str, user_data:
         abort(400, f"view {view_name} can't be recomputed at a timestamp: {e}")
     except KeyError as e:
         abort(400, f"column {e.args[0]} is not in view {view_name}")
+    warnings = root_warnings + warnings
     warnings.append(f"view {view_name} was recomputed at the timestamp: {why}")
     return df, column_names, update_notice_text_warnings(md, warnings, view_name)
 
