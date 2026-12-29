@@ -14,13 +14,17 @@ def update_rootids(
     future_map: dict,
     cg_client,
     allow_missing_lookups: bool = False,
+    sv_columns=None,
 ):
     # post process the dataframe to update all the root_ids columns
-    # with the most up to date get roots
+    # with the most up to date get roots.
+    # sv_columns: the supervoxel columns to follow (each beside its <prefix>root_id); by
+    # default every column ending in supervoxel_id
     if len(future_map) == 0:
         future_map = None
 
-    sv_columns = [c for c in df.columns if c.endswith("supervoxel_id")]
+    if sv_columns is None:
+        sv_columns = [c for c in df.columns if c.endswith("supervoxel_id")]
 
     all_root_ids = np.empty(0, dtype=np.int64)
     warnings = []
