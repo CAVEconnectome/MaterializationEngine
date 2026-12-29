@@ -1,6 +1,6 @@
 # Plan: time-travel (live / live-live) queries on CAVE views
 
-> **Status:** proposed, not started. A living document: agents and people working on any phase
+> **Status:** in progress; each phase's section says where it stands. A living document: agents and people working on any phase
 > should update its section here (status, deviations, decisions) in the same PR.
 >
 > **Decisions so far**
@@ -83,6 +83,7 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 - Fixed a latent `lake_views` bug: the shortcut that replaces a merge view with `SELECT *` from the lake applied to any `FROM t JOIN t__pcg` view, silently dropping a narrower select list. It now applies only to views named `<t>__<pcg>_merge` whose select list is plain columns.
 - `UNION ALL` views are reroot-safe when every branch pairs its root and supervoxel columns; `UNION` (deduplicating) over roots is root logic, like `DISTINCT`.
 - Minnie v1966 classification: reroot = `synapses_pni_2_v1_filtered_view`, `synapse_target_predictions_ssa_join`, `synapses_with_target_tags_v2`, `bdp_proofreading_status_and_strategy`, and the six cell-type views with no root columns. Recompute = the other 11. None unsupported.
+- Found later by phase 5's property test and fixed here: `count(*) OVER (...)` was rewritten into invalid SQL by `lake_sql`, and a recursive CTE gave broken SQL (now refused as unsupported).
 - `view_defs.py` also has `table_columns` / `lake_columns`, which read base-table columns from the database.
 
 **Deliverables**

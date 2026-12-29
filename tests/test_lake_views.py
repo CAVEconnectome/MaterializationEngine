@@ -219,6 +219,19 @@ class TestRewrites:
         with pytest.raises(lv.ViewNotSupported, match="point"):
             lv.lake_sql("v", defs, {"t": ["pt_position_x", "pt_position_y", "pt_position_z"]}, PCG, {"pt_position"})
 
+    def test_a_windows_count_runs(self):
+        view = lv.lake_sql("v", {"v": "SELECT t.id, count(*) OVER (PARTITION BY t.x) AS n FROM t"},
+                           {"t": ["id", "x"]}, PCG, set())
+        con = duckdb.connect()
+        con.execute("CREATE TABLE t AS SELECT * FROM (VALUES (1, 1), (2, 1), (3, 2)) v(id, x)")
+        assert sorted(con.execute(view.sql).fetchall()) == [(1, 2), (2, 2), (3, 1)]
+
+    def test_a_recursive_view_is_refused(self):
+        sql = """WITH RECURSIVE r AS (SELECT t.id, t.x FROM t WHERE t.x = 1 UNION
+                 SELECT t.id, t.x FROM t JOIN r ON r.id = t.x) SELECT * FROM r"""
+        with pytest.raises(lv.ViewNotSupported, match="recursive"):
+            lv.lake_sql("v", {"v": sql}, {"t": ["id", "x"]}, PCG, set())
+
     def test_view_order_puts_dependencies_first(self):
         order = lv.view_order(VIEWS)
         assert order.index("synapses_pni_2__minnie3_v1_merge") < order.index("synapses_pni_2_in_degree") \

@@ -147,6 +147,8 @@ def _expand(name: str, definitions: Dict[str, str], lakes: Dict[str, Set[str]], 
     if name in stack:
         raise ViewNotSupported(f"views refer to each other in a cycle: {' -> '.join(stack + (name,))}")
     tree = _parse(definitions[name])
+    if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
+        raise ViewNotSupported(f"{name} has a recursive CTE")
     merge = _merge_view_table(name, tree, lakes, pcg)
     if merge:
         used.add(merge[0])
@@ -252,7 +254,8 @@ def _for_daft(tree: exp.Expression) -> exp.Expression:
         return node
 
     def rewrite(node):
-        if isinstance(node, exp.Count) and not isinstance(node.parent, exp.Cast):
+        # (a window's count stays as it is: the cast can't go between count(*) and OVER)
+        if isinstance(node, exp.Count) and not isinstance(node.parent, (exp.Cast, exp.Window)):
             return exp.cast(node, "BIGINT")
         if isinstance(node, exp.NEQ) and isinstance(node.left, exp.Column) and isinstance(node.right, exp.Column):
             a, b = node.left, node.right
