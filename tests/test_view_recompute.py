@@ -28,10 +28,25 @@ class TestPure:
     def test_lake_frame_fills_crud_columns_at_the_timestamp(self):
         from materializationengine.blueprints.client.view_recompute import lake_frame
 
-        got = lake_frame(pd.DataFrame({"id": [1], "x": [2]}), ["id", "valid", "deleted", "x"])
+        types = {"id": "bigint", "valid": "boolean", "deleted": "timestamp without time zone", "x": "bigint"}
+        got = lake_frame(pd.DataFrame({"id": [1], "x": [2]}), types)
         assert list(got.columns) == ["id", "valid", "deleted", "x"]
         assert got["valid"].tolist() == [True] and got["deleted"].isna().all()
-        assert len(lake_frame(None, ["id", "pt_root_id"])) == 0
+        assert len(lake_frame(None, {"id": "bigint", "pt_root_id": "bigint"})) == 0
+
+    @pytest.mark.parametrize("rows", [0, 2])
+    def test_a_column_without_values_keeps_its_postgres_type(self, rows):
+        import duckdb
+
+        from materializationengine.blueprints.client.view_recompute import lake_frame
+
+        types = {"id": "bigint", "b": "boolean", "s": "character varying", "f": "double precision",
+                 "d": "timestamp without time zone"}
+        df = pd.DataFrame({"id": range(rows), **{c: [None] * rows for c in "bsfd"}})
+        con = duckdb.connect()
+        con.register("t", lake_frame(df, types))
+        got = con.execute("SELECT coalesce(b, false), coalesce(s, 'x'), coalesce(f, 1.5), d IS NULL FROM t").fetchall()
+        assert got == [(False, "x", 1.5, True)] * rows
 
     def test_run_view_sql(self):
         from materializationengine.blueprints.client.lake_views import lake_sql
@@ -41,7 +56,7 @@ class TestPure:
         lakes = {"t": ["id", "pt_supervoxel_id", "pt_root_id"]}
         view = lake_sql("deg", defs, lakes, PCG, set())
         df = run_view_sql(view, {"t": lake_frame(pd.DataFrame(
-            {"id": [1, 2, 3], "pt_supervoxel_id": [5, 6, 7], "pt_root_id": [10, 10, 20]}), lakes["t"])})
+            {"id": [1, 2, 3], "pt_supervoxel_id": [5, 6, 7], "pt_root_id": [10, 10, 20]}), {c: "bigint" for c in lakes["t"]})})
         assert dict(zip(df["pt_root_id"], df["n"])) == {10: 2, 20: 1}
 
     def test_finish_filters_scales_selects_and_limits(self):

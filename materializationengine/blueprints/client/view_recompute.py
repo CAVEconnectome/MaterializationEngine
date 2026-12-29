@@ -16,7 +16,7 @@ run_view_sql and finish_view_frame are pure (DataFrames in, DataFrame out) so th
 wherever the snapshots come from; recompute_view is the server's orchestration.
 """
 
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import duckdb
 import numpy as np
@@ -39,24 +39,37 @@ class TableTooLarge(Exception):
         self.table = table
 
 
-def lake_frame(df: Optional[pd.DataFrame], columns: Iterable[str]) -> pd.DataFrame:
-    """A snapshot as the lake the view's SQL reads: exactly the lake's columns, in order. A
-    column the snapshot lacks is a CRUD column (its value at the timestamp) or null."""
-    columns = list(columns)
+def _dtype(postgres_type: str) -> Optional[str]:
+    """The pandas type for a Postgres one, or None to leave a column as it came."""
+    t = postgres_type.lower()
+    if t in ("bigint", "integer", "smallint"):
+        return "Int64"
+    if t in ("double precision", "real") or t.startswith("numeric"):
+        return "Float64"
+    if t == "boolean":
+        return "boolean"
+    if t == "text" or t.startswith("character"):
+        return "string"
+    if t.startswith("timestamp"):
+        return "datetime64[ns, UTC]" if t.endswith("with time zone") else "datetime64[ns]"
+    return None
+
+
+def lake_frame(df: Optional[pd.DataFrame], types: Dict[str, str]) -> pd.DataFrame:
+    """A snapshot as the lake the view's SQL reads: exactly the lake's columns ({column:
+    Postgres type}), in order. A column the snapshot lacks is a CRUD column (its value at the
+    timestamp) or null. A column with no values gets its type from Postgres: DuckDB would
+    otherwise guess one, and refuse e.g. COALESCE(status, false)."""
     if df is None:
         df = pd.DataFrame()
-    out = pd.DataFrame(index=df.index)
-    for c in columns:
-        if c in df.columns:
-            out[c] = df[c]
-        else:
-            out[c] = _CRUD_AT_T.get(c)
-    if df.empty:
-        # keep integer types for an empty table's id-like columns, so joins still type-check
-        for c in columns:
-            if c == "id" or c.endswith(("_id", "_x", "_y", "_z")):
-                out[c] = out[c].astype("Int64")
-    return out.reset_index(drop=True)
+    out = {}
+    for c, postgres_type in types.items():
+        col = df[c] if c in df.columns else pd.Series([_CRUD_AT_T.get(c)] * len(df), index=df.index, dtype=object)
+        dtype = _dtype(postgres_type)
+        if dtype and col.isna().all():
+            col = pd.Series([None] * len(df), index=df.index, dtype=dtype)
+        out[c] = col
+    return pd.DataFrame(out, index=df.index).reset_index(drop=True)
 
 
 def run_view_sql(view: LakeView, lakes: Dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -172,7 +185,7 @@ def recompute_view(datastack_name: str, view_name: str, user_data: dict, args: d
                 live_live=live_live, max_rows=max_rows, allow_empty=True)
         except SnapshotTooLarge as e:
             raise TableTooLarge(table, max_rows + 1, max_rows) from e
-        lakes[table] = lake_frame(snap.df, inputs.lake_columns[table])
+        lakes[table] = lake_frame(snap.df, inputs.lake_types[table])
         warnings += [w for w in snap.mat_warnings + snap.prod_warnings + snap.remap_warnings
                      if not w.startswith("Query was executed using streaming")]
 

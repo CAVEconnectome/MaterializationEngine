@@ -34,7 +34,7 @@ from materializationengine.blueprints.client.live_common import (
 from materializationengine.blueprints.client.new_query import remap_query, update_rootids
 from materializationengine.blueprints.client.query_manager import QueryManager
 from materializationengine.blueprints.client.utils import update_notice_text_warnings
-from materializationengine.blueprints.client.view_defs import lake_columns, table_columns, view_definitions
+from materializationengine.blueprints.client.view_defs import lake_types, table_columns, view_definitions
 from materializationengine.blueprints.client.view_recompute import TableTooLarge, ViewNotSupported, recompute_view
 from materializationengine.chunkedgraph_gateway import chunkedgraph_cache
 from materializationengine.database import db_manager
@@ -60,11 +60,12 @@ class ViewInputs:
     """A database's view definitions and its base tables' columns, as the analysis takes them."""
 
     def __init__(self, definitions: Dict[str, str], view_columns: Dict[str, List[Dict]],
-                 lake_cols: Dict[str, List[str]]):
+                 types: Dict[str, Dict[str, str]]):
         self.definitions = definitions
         self.view_columns = view_columns
-        self.lake_columns = lake_cols
-        self.points = point_names(view_columns, lake_cols)
+        self.lake_types = types  # table -> {column: Postgres type}
+        self.lake_columns = {t: list(cols) for t, cols in types.items()}
+        self.points = point_names(view_columns, self.lake_columns)
 
 
 # production changes (views get redefined, tables added): read it again every few minutes
@@ -72,7 +73,7 @@ class ViewInputs:
 def production_view_inputs(aligned_volume: str, pcg: str) -> ViewInputs:
     engine = db_manager.get_engine(aligned_volume)
     defs, cols = view_definitions(engine)
-    return ViewInputs(defs, cols, lake_columns(table_columns(engine), pcg))
+    return ViewInputs(defs, cols, lake_types(table_columns(engine), pcg))
 
 
 # a frozen version doesn't change

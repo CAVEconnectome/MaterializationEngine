@@ -47,22 +47,28 @@ def table_columns(engine) -> Dict[str, List[Dict]]:
     return out
 
 
-def lake_columns(tables: Dict[str, List[Dict]], pcg: str) -> Dict[str, List[str]]:
-    """Each annotation table's columns as a snapshot holds them: its own columns, points split
-    into <col>_x/_y/_z, then its segmentation table's (<table>__<pcg>) columns but id. A
-    frozen version's merged tables already hold the segmentation columns."""
+def lake_types(tables: Dict[str, List[Dict]], pcg: str) -> Dict[str, Dict[str, str]]:
+    """Each annotation table's columns as a snapshot holds them, in order, with their Postgres
+    types: its own columns, points split into <col>_x/_y/_z integers, then its segmentation
+    table's (<table>__<pcg>) columns but id. A frozen version's merged tables already hold the
+    segmentation columns."""
     out = {}
     for table, cols in tables.items():
         if table.endswith(f"__{pcg}") or table in ("spatial_ref_sys",):
             continue
-        names = []
+        types: Dict[str, str] = {}
         for c in cols:
             if c["type"].startswith("geometry"):
-                names += [f"{c['name']}_{a}" for a in ("x", "y", "z")]
+                types.update({f"{c['name']}_{a}": "integer" for a in ("x", "y", "z")})
             else:
-                names.append(c["name"])
+                types[c["name"]] = c["type"]
         for c in tables.get(f"{table}__{pcg}", []):
-            if c["name"] != "id" and c["name"] not in names:
-                names.append(c["name"])
-        out[table] = names
+            if c["name"] != "id":
+                types.setdefault(c["name"], c["type"])
+        out[table] = types
     return out
+
+
+def lake_columns(tables: Dict[str, List[Dict]], pcg: str) -> Dict[str, List[str]]:
+    """The names alone (lake_types), as the view analysis takes them."""
+    return {table: list(types) for table, types in lake_types(tables, pcg).items()}

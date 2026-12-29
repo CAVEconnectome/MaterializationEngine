@@ -156,6 +156,7 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
 - `snapshot_table_at(allow_empty=True)`: a table with no rows yet gives an empty lake instead of the table query's 400.
 - A snapshot doesn't carry the CRUD columns. In the lake, `valid` is true and `deleted` and `superceded_id` are null, which is their value at T for a row alive at T. **`created` is null**: neither the frozen merged tables nor `combine_queries` keep it. A view whose SQL uses `created` will be wrong on this path. Not seen in minnie's views.
 - Each table is rerooted in its own snapshot (one batched lookup per table, not one for the whole view); this can be batched across tables later.
+- A column with no values (an empty table, or all nulls) gets its Postgres type from `ViewInputs.lake_types`. DuckDB would otherwise guess one, and e.g. `COALESCE(status, false)` failed. Found by phase 5's property test and fixed here.
 - Base-table read permissions are still not checked, as in Phase 2.
 - Tests: pure unit tests, plus `tests/test_view_recompute.py`, which runs end to end on the frozen test datastack:
   - parity with the production Postgres view at the version, for a GROUP BY view and a view with an unpaired `orig_root_id`;
