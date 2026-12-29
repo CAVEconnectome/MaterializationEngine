@@ -127,6 +127,15 @@ Routing: reroot-safe and live → frozen view + reroot (Phase 2). Everything els
   - a refused view returns 501 with its reason.
 
 ### Phase 3: Reusable base-table snapshot provider (refactor)
+**Status:** implemented on branch `live-views/3-snapshot`. Deviations and findings:
+- New `blueprints/client/live_snapshot.py`. It holds `FrozenSource` / `PostgresFrozenSource`, `production_changes`, `snapshot_table_at` and `combine_queries`, moved out of api2 (`execute_materialized_query` and `execute_production_query` lose their reroot step, which now happens once for both in `snapshot_table_at`). `assemble_live_query_dataframe` keeps only the permission check, the limit clamp, and dropping unselected columns.
+- `snapshot_table_at` takes the table live query's payload (V2QuerySchema) and returns a `Snapshot` (DataFrame, column names, the `LiveVersion` used, and the three warning lists). It does not return a `pyarrow.Table` yet: the DataFrame already has positions split into `_x/_y/_z`, and Phase 4 can convert it at the DuckDB boundary. `live_live=False` skips production's changes. With `max_rows` set it fetches up to `max_rows + 1` rows and raises `SnapshotTooLarge` if it gets more.
+- `FrozenSource.frozen_table(live_version, user_data, random_sample)` returns `(df, column_names)`, or `(None, {})` when the table isn't in the version. Same Postgres-only caveat as before: nothing outside `PostgresFrozenSource` uses `QueryManager`.
+- `update_rootids` is now a wrapper over `update_rootids_many([RerootFrame(...)])`. A live-live table query now makes one `is_latest_roots` call and one `get_roots` call instead of two of each. Neither is called when no frame has rows.
+- Behavior check: the new `tests/test_live_table_query.py` (end to end on the frozen test datastack) passes on the code before this refactor too, except for the call count it asserts. The warning texts, including their odd inner spacing, are unchanged.
+- Test data caveat: the frozen-database tests give version 1 a timestamp from before the session's rows were inserted and leave `materializedmetadata` empty. The new test's fixture corrects both for its own run, then restores them.
+- Pre-existing bug, left alone: when the version has no rows for the table and production supplies them, `select_columns` fails with a 500 (`'deleted' not found`), because the column names include production's CRUD columns that `combine_queries` drops.
+
 **Deliverables**
 - Define the `FrozenSource` interface and `PostgresFrozenSource` (see "Leaving room for Delta lakes"), with a reusable contract test.
 - Extract from `assemble_live_query_dataframe` the function `snapshot_table_at(datastack, table, T, filters, mode={'mat','live_live'}, max_rows, source: FrozenSource) -> pyarrow.Table` in lake format:
