@@ -69,9 +69,11 @@ class BaseConfig:
     MASTER_NAME = os.environ.get("MASTER_NAME", None)
     MATERIALIZATION_ROW_CHUNK_SIZE = 500
     QUERY_LIMIT_SIZE = 200000
-    # a view recomputed at a timestamp reads each table under it whole: refuse tables with
-    # more rows than this (blueprints/client/view_recompute.py)
+    # a view recomputed at a timestamp reads the tables under it, only the rows its query needs
+    # where it can tell (blueprints/client/view_recompute.py): the most rows read of one table
     VIEW_LIVE_FULL_FETCH_MAX_ROWS = int(os.environ.get("VIEW_LIVE_FULL_FETCH_MAX_ROWS", 1_000_000))
+    # and the most ids of one table that another is filtered by
+    VIEW_LIVE_MAX_JOIN_KEYS = int(os.environ.get("VIEW_LIVE_MAX_JOIN_KEYS", 100_000))
     # Postgres statement_timeout for the query and precomputed endpoints (0 disables);
     # keep it below uwsgi's harakiri so an abandoned request's query stops too.
     QUERY_STATEMENT_TIMEOUT_SECONDS = 480

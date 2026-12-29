@@ -21,7 +21,11 @@ VIEWS = {
     "rc_orig": f"""SELECT s.id, s.post_pt_position, seg.post_pt_supervoxel_id, seg.post_pt_root_id,
                seg.post_pt_root_id AS orig_root_id
         FROM {TABLE} s JOIN {TABLE}__{PCG} seg ON s.id = seg.id""",
+    # the tags are found by the synapses' ids
+    "rc_tagged": f"""SELECT s.id, seg.post_pt_root_id, t.tag, seg.post_pt_root_id AS orig_root_id
+        FROM {TABLE} s JOIN {TABLE}__{PCG} seg ON s.id = seg.id LEFT JOIN rc_tags t ON t.target_id = s.id""",
 }
+TAGS = {1: "one", 2: "two", 3: "three", 4: "four"}  # synapse id -> its tag
 
 
 class TestPure:
@@ -78,7 +82,48 @@ class TestPure:
 
 
 @pytest.fixture
-def views(api, monkeypatch, mat_metadata, test_app):  # noqa: F811
+def tags(mat_metadata, database_uri, aligned_volume_name, setup_postgis_database):
+    """rc_tags, a reference table on the synapses, in production and in version 1."""
+    from dynamicannotationdb import DynamicAnnotationInterface
+
+    interface = DynamicAnnotationInterface(database_uri, aligned_volume_name)
+    interface.annotation.create_table(
+        "rc_tags", "reference_tag", "tags", "foo@bar.com", voxel_resolution_x=4, voxel_resolution_y=4,
+        voxel_resolution_z=40, table_metadata={"reference_table": TABLE, "track_target_id_updates": False})
+    interface.annotation.insert_annotations(
+        "rc_tags", [{"target_id": i, "tag": t} for i, t in TAGS.items()])
+    prod = sa.create_engine(mat_metadata["sql_uri"])
+    mat = sa.create_engine(f"{mat_metadata['sql_uri'].rsplit('/', 1)[0]}/{DATASTACK}__mat1")
+    with prod.connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, created, valid, target_id, tag FROM rc_tags")]
+    with mat.begin() as conn:
+        conn.execute("CREATE TABLE rc_tags (id bigint PRIMARY KEY, created timestamp, deleted timestamp, "
+                     "superceded_id bigint, valid boolean, target_id bigint, tag varchar)")
+        conn.execute(sa.text("INSERT INTO rc_tags (id, created, valid, target_id, tag) "
+                             "VALUES (:id, :created, :valid, :target_id, :tag)"), rows)
+        conn.execute(sa.text("INSERT INTO materializedmetadata (schema, table_name, row_count, "
+                             "materialized_timestamp) VALUES ('reference_tag', 'rc_tags', 4, now())"))
+    yield prod
+    # the suite keeps one app context open throughout, so the teardown that closes a request's
+    # sessions never ran: theirs still hold locks on the table
+    from materializationengine.database import dynamic_annotation_cache
+
+    for db in (DATASTACK, f"{DATASTACK}__mat1"):
+        dynamic_annotation_cache.get_db(db).database.close_session()
+    with prod.begin() as conn:
+        conn.execute("SET LOCAL lock_timeout = '10s'")
+        conn.execute("DROP TABLE rc_tags CASCADE")
+        conn.execute("DELETE FROM annotation_table_metadata WHERE table_name = 'rc_tags'")
+    with mat.begin() as conn:
+        conn.execute("SET LOCAL lock_timeout = '10s'")
+        conn.execute("DROP TABLE rc_tags")
+        conn.execute("DELETE FROM materializedmetadata WHERE table_name = 'rc_tags'")
+    prod.dispose()
+    mat.dispose()
+
+
+@pytest.fixture
+def views(tags, api, monkeypatch, mat_metadata, test_app):  # noqa: F811
     from materializationengine.blueprints.client import live_views
 
     monkeypatch.setattr(live_views, "get_relevant_datastack_info", lambda name: (DATASTACK, PCG))
@@ -117,7 +162,7 @@ def query(api, view, payload, status=200, **params):
                                "direct_sql_pandas": "True", **params},
                  data=json.dumps(payload, default=str), headers={"Content-Type": "application/json"})
     assert r.status_code == status, r.get_data()[:800]
-    if status != 200:
+    if status != 200 or "explain" in params:
         return r.get_json()
     with pa.ipc.open_stream(r.get_data()) as reader:
         df = reader.read_all().to_pandas()
@@ -169,19 +214,77 @@ class TestViewRecompute:
         df = query(views, "rc_in_degree", {"timestamp": before, "live_live": False})
         assert df["n"].sum() == len(frozen(views))
 
-    def test_too_large_table_is_refused(self, views, test_app):
+    def test_too_large_table_is_refused_and_says_what_would_help(self, views, test_app):
         views.use_cg(IdentityCG())
         test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = 2
         r = query(views, "rc_in_degree", {"timestamp": self.after(views)}, status=400)
-        assert TABLE in r["message"] and "more than the 2" in r["message"]
+        assert f"{TABLE} has 4 rows, more than the 2" in r["message"]
+        assert "one of: post_pt_root_id" in r["message"]
 
-    def test_a_root_that_is_no_longer_one_is_refused(self, views):
+    def one_root(self, views):
+        """A root with two of the four synapses, and their ids."""
+        roots = frozen(views).groupby("post_pt_root_id")["id"].apply(list)
+        root = next(r for r, ids in roots.items() if len(ids) == 2)
+        return int(root), sorted(int(i) for i in roots[root])
+
+    def test_a_root_filter_reads_only_its_rows_of_large_tables(self, views, test_app):
+        root, ids = self.one_root(views)
+        views.use_cg(IdentityCG())
+        test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = 2  # both tables have 4
+        where = {"timestamp": self.after(views), "filter_equal_dict": {"rc_tagged": {"post_pt_root_id": root}}}
+        df = query(views, "rc_tagged", where)
+        assert dict(zip(df["id"], df["tag"])) == {i: TAGS[i] for i in ids}
+
+        plan = query(views, "rc_tagged", where, explain="True")
+        assert plan["path"] == "recompute" and "orig_root_id" in plan["reason"] and "refused" not in plan
+        assert plan["tables"] == [
+            {"table": TABLE, "how": "filtered", "rows_in_version": 4,
+             "filters": [{"post_pt_root_id": [{"n_values": 1, "values": [root]}]}]},
+            {"table": "rc_tags", "how": "filtered", "rows_in_version": 4,
+             "filters": [{"target_id": [{"keys_of": f"{TABLE}.id"}]}]}]
+
+    def test_a_merged_root_is_followed_back_to_the_version(self, views, test_app):
+        # the filter reaches the table as the roots MERGED was made of
+        want = frozen(views)
+        sv_to_root = {}
+        for side in ("pre", "post"):
+            sv_to_root.update(zip(want[f"{side}_pt_supervoxel_id"], want[f"{side}_pt_root_id"]))
+        merged = want["post_pt_root_id"].unique()[:2].tolist()
+        n = int(want["post_pt_root_id"].isin(merged).sum())
+        views.use_cg(MergeCG(sv_to_root, merged))
+        test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = 3
+        assert n <= 3 < len(want)
+        df = query(views, "rc_in_degree", {"timestamp": self.after(views),
+                                           "filter_in_dict": {"rc_in_degree": {"post_pt_root_id": [MERGED]}}})
+        assert df["post_pt_root_id"].tolist() == [MERGED] and df["n"].tolist() == [n]
+
+    def test_tags_changed_after_the_version_are_followed(self, views, tags, test_app):
+        root, ids = self.one_root(views)
+        views.use_cg(IdentityCG())
+        test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = 3
+        later = (views.version_ts + datetime.timedelta(seconds=10)).replace(tzinfo=None)
+        with tags.begin() as conn:
+            conn.execute(sa.text("UPDATE rc_tags SET deleted = :t, valid = false WHERE target_id = :i"),
+                         t=later, i=ids[0])
+            conn.execute(sa.text("INSERT INTO rc_tags (id, created, valid, target_id, tag) "
+                                 "VALUES (100, :t, true, :i, 'new')"), t=later, i=ids[0])
+            conn.execute(sa.text("UPDATE annotation_table_metadata SET last_modified = :t "
+                                 "WHERE table_name = 'rc_tags'"), t=later)
+        where = {"timestamp": self.after(views), "filter_equal_dict": {"rc_tagged": {"post_pt_root_id": root}}}
+        df = query(views, "rc_tagged", where)
+        assert dict(zip(df["id"], df["tag"])) == {ids[0]: "new", ids[1]: TAGS[ids[1]]}
+        df = query(views, "rc_tagged", {**where, "live_live": False})
+        assert dict(zip(df["id"], df["tag"])) == {i: TAGS[i] for i in ids}
+
+    @pytest.mark.parametrize("max_rows", [3, 100])  # read by the filter, or whole
+    def test_a_root_that_is_no_longer_one_is_refused(self, views, test_app, max_rows):
         want = frozen(views)
         sv_to_root = {}
         for side in ("pre", "post"):
             sv_to_root.update(zip(want[f"{side}_pt_supervoxel_id"], want[f"{side}_pt_root_id"]))
         merged = want["post_pt_root_id"].unique()[:2].tolist()
         views.use_cg(MergeCG(sv_to_root, merged))
+        test_app.application.config["VIEW_LIVE_FULL_FETCH_MAX_ROWS"] = max_rows
         old = {"timestamp": self.after(views), "filter_equal_dict": {"rc_in_degree": {"post_pt_root_id": merged[0]}}}
         assert str(merged[0]) in query(views, "rc_in_degree", old, status=400)["message"]
         df = query(views, "rc_in_degree", old, allow_invalid_root_ids="True")
